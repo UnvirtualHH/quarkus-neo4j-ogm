@@ -1,0 +1,69 @@
+package de.prgrm.quarkus.neo4j.ogm.processor.types;
+
+import static de.prgrm.quarkus.neo4j.ogm.processor.util.MapperUtil.*;
+
+import javax.lang.model.element.VariableElement;
+import javax.lang.model.util.Elements;
+import javax.lang.model.util.Types;
+
+import com.palantir.javapoet.CodeBlock;
+
+import de.prgrm.quarkus.neo4j.ogm.processor.TypeHandler;
+import de.prgrm.quarkus.neo4j.ogm.processor.util.MapperUtil;
+
+public class InstantTypeHandler implements TypeHandler {
+
+    @Override
+    public boolean supports(VariableElement field, Types types, Elements elements) {
+        return MapperUtil.isOfType(field, "java.time.Instant", types, elements);
+    }
+
+    @Override
+    public boolean supportsType(String fqcn) {
+        return "java.time.Instant".equals(fqcn);
+    }
+
+    @Override
+    public CodeBlock generateSetterCode(VariableElement field, String targetVar, String valueSource) {
+        String property = getPropertyName(field);
+        String setter = resolveSetterName(field);
+
+        return CodeBlock.of(
+                """
+                        var val = $L.get($S);
+                        try {
+                          if ("STRING".equals(val.type().name())) {
+                            $L.$L(java.time.Instant.parse(val.asString()));
+                          } else {
+                            $L.$L(val.asZonedDateTime().toInstant());
+                          }
+                        } catch (Exception ex) {
+                          throw new RuntimeException("Failed to parse Instant for property '" + $S + "': " + val + " (" + val.type().name() + ")", ex);
+                        }
+                        """,
+                valueSource, property,
+                targetVar, setter,
+                targetVar, setter,
+                property);
+    }
+
+    @Override
+    public CodeBlock generateToDbCode(VariableElement field, String entityVar, String mapVar) {
+        return CodeBlock.of(
+                "if ($L.$L() != null) { " +
+                        "  $L.put($S, java.time.ZonedDateTime.ofInstant($L.$L(), java.time.ZoneOffset.UTC)); " +
+                        "} else { " +
+                        "  $L.put($S, null); " +
+                        "}\n",
+                entityVar, resolveGetterName(field),
+                mapVar, getPropertyName(field),
+                entityVar, resolveGetterName(field),
+                mapVar, getPropertyName(field));
+    }
+
+    @Override
+    public CodeBlock generateParameterConversion(String sourceVar) {
+        return CodeBlock.of("($L == null ? null : java.time.ZonedDateTime.ofInstant($L, java.time.ZoneOffset.UTC))",
+                sourceVar, sourceVar);
+    }
+}
