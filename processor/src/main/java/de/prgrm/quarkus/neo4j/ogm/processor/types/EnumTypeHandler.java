@@ -60,4 +60,18 @@ public class EnumTypeHandler implements TypeHandler {
                 getter,
                 method);
     }
+
+    /** An {@code @Enumerated} field's parameter is passed by name or ordinal, like the field is stored. */
+    @Override
+    public CodeBlock generateParameterConversion(VariableElement field, String paramName) {
+        return conversion(paramName, field.getAnnotation(Enumerated.class).value());
+    }
+
+    /**
+     * Null-safe conversion of an enum parameter to the value it is stored as; the driver accepts no enums.
+     */
+    public static CodeBlock conversion(String paramName, EnumType storedAs) {
+        String method = storedAs == EnumType.ORDINAL ? "ordinal" : "name";
+        return CodeBlock.of("($L == null ? null : $L.$L())", paramName, paramName, method);
+    }
 }

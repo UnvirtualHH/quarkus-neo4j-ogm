@@ -24,6 +24,14 @@ public interface TypeHandler {
     }
 
     /**
+     * Generates the conversion of a query parameter that corresponds to the given entity field, so that the
+     * parameter is passed the way the field is stored.
+     */
+    default CodeBlock generateParameterConversion(VariableElement field, String paramName) {
+        return generateParameterConversion(paramName);
+    }
+
+    /**
      * Generates code to apply post-load converters (for context-aware converters).
      * This is called after relationships have been loaded.
      *
