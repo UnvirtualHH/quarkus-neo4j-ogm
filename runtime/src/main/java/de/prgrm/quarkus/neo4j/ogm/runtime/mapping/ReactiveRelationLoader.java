@@ -1,35 +1,29 @@
 package de.prgrm.quarkus.neo4j.ogm.runtime.mapping;
 
+import java.util.List;
+
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.ReactiveRelationVisitor;
 import io.smallrye.mutiny.Uni;
 
 /**
- * Reactive loader interface for loading relations of an entity.
+ * Reactive counterpart of {@link RelationLoader}. Implementations are generated at compile time.
+ *
+ * <p>
+ * Loading is breadth-first and batched: one query per relationship field and traversal level for the
+ * whole batch, instead of one query per entity (N+1).
  *
  * @param <T> entity type
  */
 public interface ReactiveRelationLoader<T> {
 
     /**
-     * Load all relationships for the given entity with a fresh context.
-     * Normally only used for simple cases – repositories should prefer
-     * {@link #loadRelations(Object, int, ReactiveRelationVisitor.VisitorContext)}.
+     * Loads the relationships of all given entities, recursing into the related entities up to the
+     * declared depth limits.
      *
-     * @param entity The entity to load relationships for
-     * @return A Uni that completes when all relationships are loaded
+     * @param entities the entities whose relationships are loaded; mutated in place
+     * @param currentDepth the traversal depth of {@code entities} (roots are depth 0)
+     * @param ctx traversal context of this operation (depth limit, cycle detection)
+     * @return the same list once all relationships are loaded
      */
-    default Uni<T> loadRelations(T entity) {
-        return loadRelations(entity, 0, new ReactiveRelationVisitor().newContext());
-    }
-
-    /**
-     * Load relationships for the given entity up to the specified depth,
-     * using the provided traversal context.
-     *
-     * @param entity The entity to load relationships for
-     * @param currentDepth The current traversal depth
-     * @param ctx Shared traversal context (must be the same for the whole operation)
-     * @return A Uni that completes when all relationships are loaded
-     */
-    Uni<T> loadRelations(T entity, int currentDepth, ReactiveRelationVisitor.VisitorContext ctx);
+    Uni<List<T>> loadRelations(List<T> entities, int currentDepth, ReactiveRelationVisitor.VisitorContext ctx);
 }

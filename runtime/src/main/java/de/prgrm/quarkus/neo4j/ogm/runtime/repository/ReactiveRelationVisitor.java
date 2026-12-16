@@ -31,8 +31,12 @@ public class ReactiveRelationVisitor {
     // -------------------- API methods --------------------
 
     public Uni<Boolean> shouldVisit(Object entity, int currentDepth, VisitorContext ctx) {
+        return Uni.createFrom().item(canVisit(entity, currentDepth, ctx));
+    }
+
+    private boolean canVisit(Object entity, int currentDepth, VisitorContext ctx) {
         if (entity == null) {
-            return Uni.createFrom().item(false);
+            return false;
         }
 
         Object entityId = extractEntityId(entity);
@@ -40,25 +44,22 @@ public class ReactiveRelationVisitor {
         // Depth limit
         if (currentDepth > ctx.maxDepth) {
             ctx.stats.depthLimitHits++;
-            return Uni.createFrom().item(false);
+            return false;
         }
 
         // Circular by ID
         if (entityId != null && ctx.visitedIds.contains(visitKey(entity, entityId))) {
             ctx.stats.circularReferencesPrevented++;
-            return Uni.createFrom().item(false);
+            return false;
         }
 
         // Circular by identity
-        if (entityId == null) {
-            IdentityWrapper wrapper = new IdentityWrapper(entity);
-            if (ctx.visitedObjects.contains(wrapper)) {
-                ctx.stats.circularReferencesPrevented++;
-                return Uni.createFrom().item(false);
-            }
+        if (entityId == null && ctx.visitedObjects.contains(new IdentityWrapper(entity))) {
+            ctx.stats.circularReferencesPrevented++;
+            return false;
         }
 
-        return Uni.createFrom().item(true);
+        return true;
     }
 
     /**
@@ -74,23 +75,25 @@ public class ReactiveRelationVisitor {
     }
 
     public Uni<Void> markVisited(Object entity, VisitorContext ctx) {
-        if (entity == null) {
-            return Uni.createFrom().voidItem();
-        }
+        mark(entity, ctx);
+        return Uni.createFrom().voidItem();
+    }
 
+    private void mark(Object entity, VisitorContext ctx) {
+        if (entity == null) {
+            return;
+        }
         Object entityId = extractEntityId(entity);
         if (entityId != null) {
             ctx.visitedIds.add(visitKey(entity, entityId));
         } else {
             ctx.visitedObjects.add(new IdentityWrapper(entity));
         }
-
         ctx.stats.entitiesVisited++;
         ctx.traversalPath.add(new TraversalStep(
                 entity.getClass().getSimpleName(),
                 entityId,
                 ctx.traversalPath.size()));
-        return Uni.createFrom().voidItem();
     }
 
     public Uni<Boolean> wasVisited(Object entity, VisitorContext ctx) {
@@ -126,6 +129,34 @@ public class ReactiveRelationVisitor {
         }
         String key = label + ":" + id.toString();
         return Uni.createFrom().item(ctx.persistedEntities.contains(key));
+    }
+
+    // -------------------- Synchronous API (batched loaders) --------------------
+
+    /**
+     * Checks whether the entity may be visited at the given depth and, if so, marks it as visited.
+     * Used by the generated batch loaders. The checks are purely in-memory and never block, so they
+     * are safe on the event loop.
+     *
+     * @return {@code true} if the entity is new in this traversal and within the depth limit
+     */
+    public boolean visit(Object entity, int currentDepth, VisitorContext ctx) {
+        if (!canVisit(entity, currentDepth, ctx)) {
+            return false;
+        }
+        mark(entity, ctx);
+        return true;
+    }
+
+    /**
+     * Synchronous variant of {@link #shouldLoadRelationship(int, int, VisitorContext)}.
+     */
+    public boolean allowsRelationship(int currentDepth, int maxDepth, VisitorContext ctx) {
+        if (maxDepth >= 0 && currentDepth >= maxDepth) {
+            ctx.stats.depthLimitHits++;
+            return false;
+        }
+        return true;
     }
 
     // -------------------- Context factory --------------------

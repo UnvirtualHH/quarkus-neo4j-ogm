@@ -2,24 +2,24 @@ package de.prgrm.quarkus.neo4j.ogm.runtime.processor.relations;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Map;
+import java.util.List;
 
 import javax.annotation.processing.ProcessingEnvironment;
 import javax.lang.model.element.Modifier;
 import javax.lang.model.element.TypeElement;
-import javax.lang.model.element.VariableElement;
-import javax.lang.model.type.TypeMirror;
-import javax.lang.model.util.ElementFilter;
-import javax.lang.model.util.Types;
 import javax.tools.Diagnostic;
 
 import com.palantir.javapoet.*;
 
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.RelationLoader;
-import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.Relationship;
-import de.prgrm.quarkus.neo4j.ogm.runtime.processor.util.MapperUtil;
 
+/**
+ * Generates the blocking relation loader of an entity. The loader works on a batch of entities: one
+ * query per relationship field and traversal level, run in the transaction of the calling operation.
+ */
 public class ImperativeRelationLoaderGenerator extends AbstractRelationLoaderGenerator {
+
+    private static final ClassName QUERY_RUNNER = ClassName.get("org.neo4j.driver", "QueryRunner");
 
     @Override
     public void generateRelationLoader(
@@ -28,24 +28,10 @@ public class ImperativeRelationLoaderGenerator extends AbstractRelationLoaderGen
             String loaderClassName,
             ProcessingEnvironment processingEnv) {
 
-        boolean hasRelationships = ElementFilter.fieldsIn(entityType.getEnclosedElements()).stream()
-                .anyMatch(f -> f.getAnnotation(Relationship.class) != null
-                        && shouldFetchRelationship(f.getAnnotation(Relationship.class)));
+        ClassName entity = ClassName.bestGuess(entityType.getQualifiedName().toString());
 
-        Types types = processingEnv.getTypeUtils();
-        TypeMirror listType = processingEnv.getElementUtils()
-                .getTypeElement("java.util.List").asType();
-
-        TypeSpec.Builder classBuilder = buildImperativeClassBase(loaderClassName, entityType.getQualifiedName().toString());
-
-        classBuilder.addMethod(buildImperativeLoaderWithDepth(
-                entityType,
-                entityType.getQualifiedName().toString(),
-                types,
-                listType,
-                processingEnv).build());
-
-        classBuilder.addMethod(buildImperativeRecursiveLoader().build());
+        TypeSpec.Builder classBuilder = buildClassBase(loaderClassName, entity);
+        classBuilder.addMethod(buildLoader(entity, relationFields(entityType, processingEnv)));
 
         try {
             JavaFile.builder(packageName, classBuilder.build())
@@ -59,7 +45,7 @@ public class ImperativeRelationLoaderGenerator extends AbstractRelationLoaderGen
         }
     }
 
-    private TypeSpec.Builder buildImperativeClassBase(String loaderClassName, String qualifiedName) {
+    private TypeSpec.Builder buildClassBase(String loaderClassName, ClassName entity) {
         ClassName repositoryRegistryClass = ClassName.get("de.prgrm.quarkus.neo4j.ogm.runtime.repository",
                 "RepositoryRegistry");
         ClassName relationVisitorClass = ClassName.get("de.prgrm.quarkus.neo4j.ogm.runtime.repository",
@@ -68,8 +54,7 @@ public class ImperativeRelationLoaderGenerator extends AbstractRelationLoaderGen
         return TypeSpec.classBuilder(loaderClassName)
                 .addModifiers(Modifier.PUBLIC, Modifier.FINAL)
                 .addAnnotation(ClassName.get("jakarta.enterprise.context", "ApplicationScoped"))
-                .addSuperinterface(ParameterizedTypeName.get(
-                        ClassName.get(RelationLoader.class), ClassName.bestGuess(qualifiedName)))
+                .addSuperinterface(ParameterizedTypeName.get(ClassName.get(RelationLoader.class), entity))
                 .addField(repositoryRegistryClass, "registry", Modifier.PRIVATE, Modifier.FINAL)
                 .addField(relationVisitorClass, "relationVisitor", Modifier.PRIVATE, Modifier.FINAL)
                 .addMethod(MethodSpec.constructorBuilder()
@@ -83,107 +68,45 @@ public class ImperativeRelationLoaderGenerator extends AbstractRelationLoaderGen
                 .addMethod(MethodSpec.methodBuilder("getNodeId")
                         .addModifiers(Modifier.PRIVATE)
                         .returns(Object.class)
-                        .addParameter(ClassName.bestGuess(qualifiedName), "entity")
+                        .addParameter(entity, "entity")
                         .addStatement("return registry.getRepository($T.class).getEntityMapper().getNodeId(entity)",
-                                ClassName.bestGuess(qualifiedName))
+                                entity)
                         .build());
     }
 
-    private MethodSpec.Builder buildImperativeLoaderWithDepth(TypeElement entityType, String qualifiedName,
-            Types types, TypeMirror listType, ProcessingEnvironment env) {
-        String sourceLabel = resolveLabel(entityType);
-        String sourceIdProperty = resolveIdProperty(entityType);
-
+    private MethodSpec buildLoader(ClassName entity, List<RelationField> fields) {
         MethodSpec.Builder builder = MethodSpec.methodBuilder("loadRelations")
                 .addAnnotation(Override.class)
                 .addModifiers(Modifier.PUBLIC)
                 .returns(void.class)
-                .addParameter(ClassName.bestGuess(qualifiedName), "entity")
+                .addParameter(ParameterizedTypeName.get(ClassName.get(List.class), entity), "entities")
                 .addParameter(int.class, "currentDepth")
-                .addStatement("Object id = getNodeId(entity)")
-                .beginControlFlow("if (id == null)")
+                .addParameter(QUERY_RUNNER, "runner");
+
+        if (fields.isEmpty()) {
+            return builder.addComment("No fetchable relationships").build();
+        }
+
+        builder.addCode(groupEntities(entity, "relationVisitor.shouldVisit(entity, currentDepth)",
+                "relationVisitor.markVisited(entity)"));
+        builder.beginControlFlow("if (groups.isEmpty())")
                 .addStatement("return")
                 .endControlFlow()
-                .beginControlFlow("if (!relationVisitor.shouldVisit(entity, currentDepth))")
-                .addStatement("return")
-                .endControlFlow()
-                .addStatement("relationVisitor.markVisited(entity)");
+                .addStatement("$T<Object> ids = new $T<>(groups.keySet())", List.class, ArrayList.class);
 
-        for (VariableElement field : ElementFilter.fieldsIn(entityType.getEnclosedElements())) {
-            Relationship rel = field.getAnnotation(Relationship.class);
-            if (rel == null || !shouldFetchRelationship(rel))
-                continue;
-
-            String fieldName = field.getSimpleName().toString();
-            String setter = resolveSetterName(field);
-            String fieldType = MapperUtil.stripAnnotations(field.asType().toString());
-            boolean isList = types.isAssignable(field.asType(), types.erasure(listType));
-            String relatedType = isList
-                    ? fieldType.substring(fieldType.indexOf('<') + 1, fieldType.lastIndexOf('>'))
-                    : fieldType;
-
-            String query = buildQuery(sourceLabel, sourceIdProperty, rel.direction(), rel.type(),
-                    resolveLabel(relatedType, env));
-
+        for (RelationField field : fields) {
             // Beyond the depth limit the field is left untouched (null). It must not be set to an empty
             // collection: on a later update a non-null collection is treated as "managed" and would
             // detach every existing edge of that relationship.
-            builder.addComment("Loading relation $L (max depth: $L)", fieldName, rel.maxDepth());
-            builder.beginControlFlow("if (relationVisitor.shouldLoadRelationship(currentDepth, $L))", rel.maxDepth());
-            builder.addStatement("var results = registry.getRepository($T.class).queryWithoutRelations($S, $T.of($S, id))",
-                    ClassName.bestGuess(relatedType), query, Map.class, "id");
-
-            if (isList) {
-                builder.addStatement("entity.$L(new $T<>(results))", setter, ArrayList.class);
-                builder.beginControlFlow("for (var item : results)");
-                builder.addStatement("loadRelationRecursively(item, currentDepth + 1)");
-                builder.endControlFlow();
-            } else {
-                builder.addStatement("var result = results.isEmpty() ? null : results.get(0)");
-                builder.addStatement("entity.$L(result)", setter);
-                builder.beginControlFlow("if (result != null)");
-                builder.addStatement("loadRelationRecursively(result, currentDepth + 1)");
-                builder.endControlFlow();
-            }
-            builder.endControlFlow();
+            builder.addComment("Relation $L (max depth: $L)", field.name(), field.maxDepth())
+                    .beginControlFlow("if (relationVisitor.shouldLoadRelationship(currentDepth, $L))", field.maxDepth())
+                    .addStatement("var repository = registry.getRepository($T.class)", field.relatedType())
+                    .addStatement("var related = repository.queryRelated(runner, $S, ids)", field.query())
+                    .addCode(assignRelated(field))
+                    .addStatement("$T.loadNested(repository, next, currentDepth + 1, runner)", RELATION_BATCH)
+                    .endControlFlow();
         }
 
-        return builder;
-    }
-
-    /**
-     * Loads the relations of a related entity through its own generated loader (which performs the
-     * visit/depth checks itself) and applies its post-load converters afterwards.
-     */
-    private MethodSpec.Builder buildImperativeRecursiveLoader() {
-        TypeName repositoryType = ParameterizedTypeName.get(
-                ClassName.get("de.prgrm.quarkus.neo4j.ogm.runtime.repository", "Repository"),
-                ClassName.get(Object.class));
-        TypeName loaderType = ParameterizedTypeName.get(
-                ClassName.get("de.prgrm.quarkus.neo4j.ogm.runtime.mapping", "RelationLoader"),
-                ClassName.get(Object.class));
-        TypeName classOfObject = ParameterizedTypeName.get(ClassName.get(Class.class), ClassName.get(Object.class));
-
-        return MethodSpec.methodBuilder("loadRelationRecursively")
-                .addModifiers(Modifier.PRIVATE)
-                .addAnnotation(AnnotationSpec.builder(SuppressWarnings.class)
-                        .addMember("value", "$S", "unchecked")
-                        .build())
-                .returns(void.class)
-                .addParameter(Object.class, "entity")
-                .addParameter(int.class, "depth")
-                .beginControlFlow("if (entity == null)")
-                .addStatement("return")
-                .endControlFlow()
-                .addStatement("$T type = ($T) entity.getClass()", classOfObject, classOfObject)
-                .beginControlFlow("if (!registry.isRegistered(type))")
-                .addStatement("return")
-                .endControlFlow()
-                .addStatement("$T repository = ($T) registry.getRepository(type)", repositoryType, repositoryType)
-                .addStatement("$T loader = ($T) repository.getRelationLoader()", loaderType, loaderType)
-                .beginControlFlow("if (loader != null)")
-                .addStatement("loader.loadRelations(entity, depth)")
-                .endControlFlow()
-                .addStatement("repository.getEntityMapper().applyPostLoadConverters(entity)");
+        return builder.build();
     }
 }
