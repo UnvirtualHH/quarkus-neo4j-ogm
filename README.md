@@ -2,7 +2,8 @@
 
 [![Maven Central](https://img.shields.io/maven-central/v/de.prgrm.quarkus-neo4j-ogm/quarkus-neo4j-ogm.svg)](https://central.sonatype.com/artifact/de.prgrm.quarkus-neo4j-ogm/quarkus-neo4j-ogm)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
-[![Java 25](https://img.shields.io/badge/Java-25-blue.svg)](https://openjdk.java.net/)
+[![Java 21+](https://img.shields.io/badge/Java-21%2B-blue.svg)](https://openjdk.java.net/)
+[![Quarkus 4](https://img.shields.io/badge/Quarkus-4.0-blue.svg)](https://quarkus.io/)
 
 A modern, type-safe Object-Graph Mapping (OGM) extension for Quarkus that brings elegant Neo4j database integration with zero runtime reflection overhead.
 
@@ -47,7 +48,7 @@ This extension bridges the gap between Neo4j's powerful graph database capabilit
 
 - **Java**: 21 or higher (Java 25 recommended)
 - **Maven**: 3.8.6 or higher
-- **Quarkus**: 3.30.6 or higher
+- **Quarkus**: 4.0 or higher (for Quarkus 3.x use the 1.0.x line)
 - **Neo4j**: 5.x
 
 ### Installation
@@ -58,7 +59,7 @@ Add the dependency to your `pom.xml`:
 <dependency>
     <groupId>de.prgrm.quarkus-neo4j-ogm</groupId>
     <artifactId>quarkus-neo4j-ogm</artifactId>
-    <version>1.0.10</version>
+    <version>2.0.0</version>
 </dependency>
 ```
 
@@ -497,7 +498,7 @@ mvn clean install -DskipTests
 mvn clean package -Pnative
 ```
 
-**Note**: The project uses Java 25. The `impsort-maven-plugin` is disabled as it doesn't yet support Java 25.
+**Note**: The project is compiled for Java 21 (the Quarkus 4 baseline) and builds on any newer JDK.
 
 ## Architecture
 
@@ -580,7 +581,7 @@ Contributions are welcome! Please follow these steps:
 
 ### Development Requirements
 
-- Java 25
+- Java 21 or newer
 - Maven 3.8.6+
 - Docker (for integration tests)
 - Neo4j 5.x (via Testcontainers)
