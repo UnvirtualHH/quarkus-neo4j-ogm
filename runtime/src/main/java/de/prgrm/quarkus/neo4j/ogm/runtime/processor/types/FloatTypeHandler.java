@@ -8,6 +8,6 @@ public class FloatTypeHandler extends AbstractSimpleTypeHandler {
 
     @Override
     protected String readMethod() {
-        return "asDouble";
+        return "asFloat";
     }
 }

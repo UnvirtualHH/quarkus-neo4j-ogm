@@ -65,7 +65,7 @@ public class RelationVisitor {
         }
 
         // Circular reference by ID
-        if (entityId != null && context.visitedIds.contains(entityId)) {
+        if (entityId != null && context.visitedIds.contains(visitKey(entity, entityId))) {
             context.stats.circularReferencesPrevented++;
             if (context.debug) {
                 LOG.debugf("Skip circular visit of %s[id=%s]",
@@ -96,7 +96,7 @@ public class RelationVisitor {
      * so no runtime reflection is needed to read the {@code @Relationship} annotation.
      */
     public boolean shouldLoadRelationship(int currentDepth, int maxDepth) {
-        if (currentDepth >= maxDepth) {
+        if (maxDepth >= 0 && currentDepth >= maxDepth) {
             CONTEXT.get().stats.depthLimitHits++;
             return false;
         }
@@ -114,7 +114,7 @@ public class RelationVisitor {
         Object entityId = extractEntityId(entity);
 
         if (entityId != null) {
-            context.visitedIds.add(entityId);
+            context.visitedIds.add(visitKey(entity, entityId));
         } else {
             context.visitedObjects.add(new IdentityWrapper(entity));
         }
@@ -137,7 +137,7 @@ public class RelationVisitor {
         Object entityId = extractEntityId(entity);
 
         if (entityId != null) {
-            return context.visitedIds.contains(entityId);
+            return context.visitedIds.contains(visitKey(entity, entityId));
         }
         return context.visitedObjects.contains(new IdentityWrapper(entity));
     }
@@ -224,6 +224,14 @@ public class RelationVisitor {
                 ? (EntityMapper<Object>) mapperRegistry.find((Class<Object>) entity.getClass())
                 : null;
         return (mapper != null) ? mapper.getNodeId(entity) : null;
+    }
+
+    /**
+     * Key used for cycle detection: type and id, so that equal ids of different entity types do not
+     * collide (e.g. numeric ids).
+     */
+    private Object visitKey(Object entity, Object entityId) {
+        return entityId == null ? null : entity.getClass().getName() + ":" + entityId;
     }
 
     // ========================= Inner Classes =========================
