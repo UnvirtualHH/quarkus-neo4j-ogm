@@ -28,4 +28,18 @@ public class PersonService {
         personRepository.create(d);
         throw new RuntimeException("Simulated failure to trigger rollback");
     }
+
+    @Transactional
+    public void createWithErrorNotException(Person c) {
+        personRepository.create(c);
+        throw new AssertionError("Simulated java.lang.Error");
+    }
+
+    @Transactional
+    public boolean transactionActive() {
+        return txManager.isTransactionActive();
+    }
+
+    @Inject
+    de.prgrm.quarkus.neo4j.ogm.runtime.tx.TransactionManager txManager;
 }

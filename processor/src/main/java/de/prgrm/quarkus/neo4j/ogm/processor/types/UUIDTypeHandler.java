@@ -1,18 +1,21 @@
 package de.prgrm.quarkus.neo4j.ogm.processor.types;
 
-import static de.prgrm.quarkus.neo4j.ogm.processor.util.MapperUtil.*;
+import java.util.UUID;
 
 import javax.lang.model.element.VariableElement;
 import javax.lang.model.util.Elements;
 import javax.lang.model.util.Types;
 
-import com.palantir.javapoet.ClassName;
 import com.palantir.javapoet.CodeBlock;
 
 import de.prgrm.quarkus.neo4j.ogm.processor.TypeHandler;
 import de.prgrm.quarkus.neo4j.ogm.processor.util.MapperUtil;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.GeneratedValue;
 
+/**
+ * {@code UUID}, stored as its string form. A {@code @GeneratedValue} UUID is generated on the first
+ * {@code toDb} of an entity without one.
+ */
 public class UUIDTypeHandler implements TypeHandler {
 
     @Override
@@ -27,42 +30,22 @@ public class UUIDTypeHandler implements TypeHandler {
 
     @Override
     public CodeBlock generateSetterCode(VariableElement field, String targetVar, String valueSource) {
-        return CodeBlock.of(
-                "$L.$L($T.fromString($L.get($S).asString()));\n",
-                targetVar,
-                resolveSetterName(field),
-                ClassName.get("java.util", "UUID"),
-                valueSource,
-                getPropertyName(field));
+        return HandlerSupport.set(field, targetVar,
+                CodeBlock.of("$T.fromString($L.asString())", UUID.class, HandlerSupport.value(field, valueSource)));
     }
 
     @Override
     public CodeBlock generateToDbCode(VariableElement field, String entityVar, String mapVar) {
-        String getter = resolveGetterName(field);
-        String setter = resolveSetterName(field);
-        String prop = getPropertyName(field);
-
-        boolean isGenerated = field.getAnnotation(GeneratedValue.class) != null;
-
+        CodeBlock getter = HandlerSupport.get(field, entityVar);
         CodeBlock.Builder code = CodeBlock.builder();
-
-        code.addStatement("$T id = $L.$L()",
-                ClassName.get("java.util", "UUID"),
-                entityVar,
-                getter);
-
-        if (isGenerated) {
-            code.beginControlFlow("if (id == null)")
-                    .addStatement("id = $T.randomUUID()", ClassName.get("java.util", "UUID"))
-                    .addStatement("$L.$L(id)", entityVar, setter)
+        // No local variables: an entity may have several UUID fields.
+        if (field.getAnnotation(GeneratedValue.class) != null) {
+            code.beginControlFlow("if ($L == null)", getter)
+                    .addStatement("$L.$L($T.randomUUID())", entityVar, MapperUtil.resolveSetterName(field), UUID.class)
                     .endControlFlow();
         }
-
-        code.beginControlFlow("if (id != null)")
-                .addStatement("$L.put($S, id.toString())", mapVar, prop)
-                .endControlFlow();
-
-        return code.build();
+        return code.add(HandlerSupport.put(field, entityVar, mapVar,
+                HandlerSupport.nullSafe(field, entityVar, CodeBlock.of("$L.toString()", getter)))).build();
     }
 
     @Override

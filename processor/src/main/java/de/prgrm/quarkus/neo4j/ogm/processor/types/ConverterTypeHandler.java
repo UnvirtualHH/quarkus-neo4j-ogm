@@ -16,6 +16,10 @@ import com.palantir.javapoet.TypeName;
 import de.prgrm.quarkus.neo4j.ogm.processor.TypeHandler;
 import de.prgrm.quarkus.neo4j.ogm.runtime.enums.Convert;
 
+/**
+ * Fields with {@code @Convert}: stored as the graph value of their {@code AttributeConverter<X, G>}, read
+ * back with the driver accessor matching {@code G}.
+ */
 public class ConverterTypeHandler implements TypeHandler {
 
     private Types typeUtils;
@@ -48,15 +52,16 @@ public class ConverterTypeHandler implements TypeHandler {
                     valueSource, getPropertyName(field));
             return builder.build();
         } else {
-            // Standard converter: convert immediately
+            // Standard converter: convert immediately, reading the value as the converter's graph type
             CodeBlock.Builder builder = CodeBlock.builder()
                     .addStatement("$T $L = new $T()", converterClass, converterVar, converterClass);
-            builder.addStatement("$L.$L($L.toEntityAttribute($L.get($S).asString()))",
+            builder.addStatement("$L.$L($L.toEntityAttribute($L))",
                     targetVar,
                     resolveSetterName(field),
                     converterVar,
-                    valueSource,
-                    getPropertyName(field));
+                    readGraphValue(graphType(converterType, typeUtils, elementUtils),
+                            CodeBlock.of("$L.get($S)", valueSource, getPropertyName(field)), typeUtils)
+                            .orElseThrow());
             return builder.build();
         }
     }
@@ -65,7 +70,7 @@ public class ConverterTypeHandler implements TypeHandler {
     public CodeBlock generateToDbCode(VariableElement field, String entityVar, String mapVar) {
         TypeMirror converterType = getConverterType(field);
         TypeName converterClass = TypeName.get(converterType);
-        String converterVar = field.getSimpleName().toString() + "Converter";
+        String converterVar = "_" + field.getSimpleName().toString() + "Converter";
         String getter = resolveGetterName(field);
         String property = getPropertyName(field);
         boolean isContextAware = isContextAwareConverter(converterType);
@@ -73,17 +78,18 @@ public class ConverterTypeHandler implements TypeHandler {
         CodeBlock.Builder builder = CodeBlock.builder()
                 .addStatement("$T $L = new $T()", converterClass, converterVar, converterClass);
 
+        // A null attribute is put as null (an update removes the property); the converter is not called.
         if (isContextAware) {
             // Context-aware converter: pass entity as second parameter
-            builder.addStatement("if ($L.$L() != null) $L.put($S, $L.toGraphProperty($L.$L(), $L))",
-                    entityVar, getter,
+            builder.addStatement("$L.put($S, $L.$L() == null ? null : $L.toGraphProperty($L.$L(), $L))",
                     mapVar, property,
+                    entityVar, getter,
                     converterVar, entityVar, getter, entityVar);
         } else {
             // Standard converter: only pass value
-            builder.addStatement("if ($L.$L() != null) $L.put($S, $L.toGraphProperty($L.$L()))",
-                    entityVar, getter,
+            builder.addStatement("$L.put($S, $L.$L() == null ? null : $L.toGraphProperty($L.$L()))",
                     mapVar, property,
+                    entityVar, getter,
                     converterVar, entityVar, getter);
         }
 
@@ -118,7 +124,62 @@ public class ConverterTypeHandler implements TypeHandler {
         return builder.build();
     }
 
-    private TypeMirror getConverterType(VariableElement field) {
+    /**
+     * The graph type {@code G} of a converter implementing {@code AttributeConverter<X, G>}, resolved
+     * through its supertypes; {@code null} if it cannot be determined.
+     */
+    public static TypeMirror graphType(TypeMirror converterType, Types types, Elements elements) {
+        TypeElement attributeConverter = elements.getTypeElement(ATTRIBUTE_CONVERTER);
+        if (attributeConverter == null) {
+            return null;
+        }
+        TypeMirror target = types.erasure(attributeConverter.asType());
+        java.util.Deque<TypeMirror> queue = new java.util.ArrayDeque<>();
+        queue.add(converterType);
+        while (!queue.isEmpty()) {
+            TypeMirror current = queue.poll();
+            if (types.isSameType(types.erasure(current), target)) {
+                if (current instanceof DeclaredType declared && declared.getTypeArguments().size() == 2) {
+                    TypeMirror graph = declared.getTypeArguments().get(1);
+                    return graph.getKind() == javax.lang.model.type.TypeKind.DECLARED
+                            || graph.getKind() == javax.lang.model.type.TypeKind.ARRAY ? graph : null;
+                }
+                return null;
+            }
+            queue.addAll(types.directSupertypes(current));
+        }
+        return null;
+    }
+
+    /**
+     * Reads a graph value as the converter's graph type: {@code String}, the numeric wrappers,
+     * {@code Boolean}, the {@code java.time} types the driver supports, {@code byte[]} or {@code Object}.
+     * Empty if the graph type is not supported.
+     */
+    public static java.util.Optional<CodeBlock> readGraphValue(TypeMirror graphType, CodeBlock value, Types types) {
+        if (graphType == null) {
+            return java.util.Optional.empty();
+        }
+        if (graphType.getKind() == javax.lang.model.type.TypeKind.ARRAY) {
+            return ((javax.lang.model.type.ArrayType) graphType).getComponentType()
+                    .getKind() == javax.lang.model.type.TypeKind.BYTE
+                            ? java.util.Optional.of(CodeBlock.of("$L.asByteArray()", value))
+                            : java.util.Optional.empty();
+        }
+        String name = rawName(graphType, types);
+        if ("java.lang.Object".equals(name)) {
+            return java.util.Optional.of(CodeBlock.of("$L.asObject()", value));
+        }
+        // Types that would need a conversion before the driver accepts them are not supported as graph type.
+        if (ValueCodec.write(graphType, value, types).isPresent()) {
+            return java.util.Optional.empty();
+        }
+        return ValueCodec.read(graphType, value, types);
+    }
+
+    private static final String ATTRIBUTE_CONVERTER = "de.prgrm.quarkus.neo4j.ogm.runtime.converter.AttributeConverter";
+
+    public static TypeMirror getConverterType(VariableElement field) {
         try {
             field.getAnnotation(Convert.class).value(); // Will throw
             throw new IllegalStateException("Expected MirroredTypeException");

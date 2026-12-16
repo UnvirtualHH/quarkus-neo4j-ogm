@@ -12,6 +12,11 @@
     </parent>
 
     <artifactId>quarkus-neo4j-ogm-processor</artifactId>
+
+    <properties>
+        <compile-testing.version>0.24.0</compile-testing.version>
+        <truth.version>1.4.5</truth.version>
+    </properties>
     <name>Quarkus Neo4j OGM - Annotation Processor</name>
     <description>
         Annotation processor generating mappers, repositories and relation loaders at compile time.
@@ -37,6 +42,25 @@
             <artifactId>auto-service-annotations</artifactId>
             <version>1.1.1</version>
             <scope>provided</scope>
+        </dependency>
+
+        <!-- Compile tests: run the processor on small sources and assert diagnostics / generated code -->
+        <dependency>
+            <groupId>com.google.testing.compile</groupId>
+            <artifactId>compile-testing</artifactId>
+            <version>${compile-testing.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.google.truth</groupId>
+            <artifactId>truth</artifactId>
+            <version>${truth.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
         </dependency>
     </dependencies>
 

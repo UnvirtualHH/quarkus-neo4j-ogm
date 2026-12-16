@@ -12,6 +12,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.neo4j.driver.Driver;
 import org.neo4j.driver.Session;
+import org.neo4j.driver.exceptions.TransientException;
 
 import de.prgrm.quarkus.neo4j.ogm.it.model.FailOnceConverter;
 import de.prgrm.quarkus.neo4j.ogm.it.model.RetryProbe;
@@ -22,8 +23,9 @@ import io.quarkus.test.junit.QuarkusTest;
  * Blocking repository operations run as managed transactions (executeRead / executeWrite):
  * <ul>
  * <li>transient failures are retried by the driver, and a retried attempt starts with a clean traversal
- * state (otherwise relationships would be skipped as "already loaded" / "already persisted"). Reads
- * exercise the state reset: the failure happens after the root has been marked as visited;</li>
+ * state (otherwise relationships would be skipped as "already loaded"): the failure happens after the root
+ * has been marked as visited;</li>
+ * <li>writes convert the entities before the transaction, so a failing conversion writes nothing;</li>
  * <li>reads run with access mode READ, so they can be routed to followers in a cluster.</li>
  * </ul>
  */
@@ -46,18 +48,21 @@ public class ManagedTransactionTest {
     }
 
     @Test
-    void writeIsRetried() {
+    void failingConversionWritesNothing() {
         RetryProbe target = new RetryProbe("target", FailOnceConverter.TRIGGER, null);
         RetryProbe source = new RetryProbe("source", "ok", List.of(target));
 
-        // The first attempt fails while converting the target; the retry must persist source, target and
-        // relationship exactly once.
+        // Entities are converted before the write transaction starts: a failing converter is reported to the
+        // caller (it is not a database error, so it is not retried) and nothing is written.
         FailOnceConverter.failNextWrite();
-        repository.create(source);
+        assertThrows(TransientException.class, () -> repository.create(source));
 
         assertFalse(FailOnceConverter.pending(), "the simulated failure was triggered");
+        assertEquals(0L, count("MATCH (n:RetryProbe) RETURN count(n)"));
+
+        repository.create(source);
         assertEquals(1L, count("MATCH (:RetryProbe {id: 'source'})-[:LINKS]->(:RetryProbe {id: 'target'}) RETURN count(*)"));
-        assertEquals(2L, count("MATCH (n:RetryProbe) RETURN count(n)"), "nothing is left over from the failed attempt");
+        assertEquals(2L, count("MATCH (n:RetryProbe) RETURN count(n)"));
     }
 
     @Test

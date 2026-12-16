@@ -1,6 +1,9 @@
 package de.prgrm.quarkus.neo4j.ogm.runtime.repository;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -10,16 +13,15 @@ import java.util.function.Function;
 import org.jboss.logging.Logger;
 import org.neo4j.driver.Driver;
 import org.neo4j.driver.Record;
-import org.neo4j.driver.Values;
+import org.neo4j.driver.reactive.ReactiveQueryRunner;
 import org.neo4j.driver.reactive.ReactiveResult;
 import org.neo4j.driver.reactive.ReactiveSession;
 
-import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.*;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.EntityMapper;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.EntityWithRelations;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.ReactiveRelationLoader;
-import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.RelationshipData;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.errors.Neo4jExceptionTranslator;
+import de.prgrm.quarkus.neo4j.ogm.runtime.repository.errors.NotFoundRepositoryException;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.util.CypherIdentifier;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.util.Filter;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.util.Pageable;
@@ -33,15 +35,20 @@ import io.smallrye.mutiny.Uni;
 
 /**
  * Reactive repository base class for Neo4j OGM.
+ *
+ * <p>
+ * Every operation runs in exactly one transaction, together with the loading or writing of its relationships:
+ * <ul>
+ * <li>without a {@link ReactiveTxContext} as a managed transaction ({@code executeRead}/{@code executeWrite},
+ * retried on transient errors), so a write is atomic and a read sees one consistent snapshot;</li>
+ * <li>with a context (see {@link ReactiveTransactionManager#inTransaction(Function)}) in that transaction.</li>
+ * </ul>
+ * Results are collected before they are emitted: a {@link Multi} is a convenience, not a cursor. Nothing is
+ * executed before subscription, and invalid arguments are reported as a failure, never thrown.
  */
 public abstract class ReactiveRepository<T> {
 
     private static final Logger LOG = Logger.getLogger(ReactiveRepository.class);
-
-    /**
-     * Number of root entities whose relationships are loaded together.
-     */
-    private static final int ROOT_BATCH_SIZE = 500;
 
     protected final Driver driver;
     protected final String label;
@@ -92,60 +99,8 @@ public abstract class ReactiveRepository<T> {
     protected abstract Class<T> getEntityType();
 
     // ----------------------------------------------------------
-    // Visitor context handling
+    // Ids
     // ----------------------------------------------------------
-
-    /**
-     * Creates a fresh traversal context. The repository is application scoped and shared by all
-     * concurrent callers, so traversal state must never live in a field: every load of a root entity
-     * and every persist operation gets its own context.
-     */
-    private ReactiveRelationVisitor.VisitorContext newVisitorContext() {
-        return relationVisitor != null ? relationVisitor.newContext() : null;
-    }
-
-    /**
-     * @deprecated traversal state is per operation now; this method has no effect.
-     */
-    @Deprecated(since = "1.0.11", forRemoval = true)
-    public void setVisitorContext(ReactiveRelationVisitor.VisitorContext ctx) {
-        // no-op: a shared context leaked traversal state between concurrent callers
-    }
-
-    /**
-     * @deprecated traversal state is per operation now; always returns {@code null}.
-     */
-    @Deprecated(since = "1.0.11", forRemoval = true)
-    public ReactiveRelationVisitor.VisitorStats getVisitorStats() {
-        return null;
-    }
-
-    /**
-     * @deprecated traversal state is per operation now; always returns an empty list.
-     */
-    @Deprecated(since = "1.0.11", forRemoval = true)
-    public List<ReactiveRelationVisitor.TraversalStep> getTraversalPath() {
-        return List.of();
-    }
-
-    // ----------------------------------------------------------
-    // Public Repository API (non-transactional: open/close per call)
-    // ----------------------------------------------------------
-
-    /**
-     * Converts an ID object to a value suitable for Neo4j queries.
-     * All ID types (UUID, String, Long, etc.) are converted via toString().
-     *
-     * @param id the ID object
-     * @return the ID as a string representation
-     */
-    @Deprecated(since = "1.0.11", forRemoval = true)
-    protected String convertIdToString(Object id) {
-        if (id == null) {
-            return null;
-        }
-        return id.toString();
-    }
 
     /**
      * Converts an ID object to the value stored in Neo4j: UUIDs are stored as strings, every other
@@ -165,232 +120,120 @@ public abstract class ReactiveRepository<T> {
         return CypherIdentifier.requireValidProperty(entityMapper.getNodeIdPropertyName());
     }
 
+    /** {@code {id: <converted id>}}; a {@code null} id matches no node. */
+    private Map<String, Object> idParameter(Object id) {
+        return Collections.singletonMap("id", convertId(id));
+    }
+
+    private String matchById() {
+        return "MATCH (n:" + label + " {" + idProperty() + ": $id}) ";
+    }
+
+    // ----------------------------------------------------------
+    // Reads
+    // ----------------------------------------------------------
+
+    /**
+     * Finds the entity with the given id, with its relationships.
+     *
+     * @throws NotFoundRepositoryException (as failure) if there is none
+     */
     public Uni<T> findById(Object id) {
-        return runReadQuerySingle(null, "MATCH (n:" + label + " {" + idProperty() + ": $id}) RETURN n",
-                Map.of("id", convertId(id)))
-                .flatMap(this::loadRelations);
+        return findById(null, id);
+    }
+
+    public Uni<T> findById(ReactiveTxContext ctx, Object id) {
+        return findByIdOptional(ctx, id).map(found -> found.orElseThrow(
+                () -> new NotFoundRepositoryException(getEntityType().getSimpleName() + " not found")));
     }
 
     public Uni<Optional<T>> findByIdOptional(Object id) {
-        return runReadQuerySingle(null, "MATCH (n:" + label + " {" + idProperty() + ": $id}) RETURN n",
-                Map.of("id", convertId(id)))
-                .flatMap(this::loadRelations)
-                .map(Optional::ofNullable)
-                .onItem().ifNull().continueWith(Optional.empty());
+        return findByIdOptional(null, id);
+    }
+
+    public Uni<Optional<T>> findByIdOptional(ReactiveTxContext ctx, Object id) {
+        return readList(ctx, () -> matchById() + "RETURN n AS node", () -> idParameter(id), true)
+                .map(list -> list.isEmpty() ? Optional.<T> empty() : Optional.of(list.getFirst()));
     }
 
     public Multi<T> findAll() {
-        return runReadQuery(null, "MATCH (n:" + label + ") RETURN n", Map.of())
-                .plug(this::withRelations);
+        return findAll((ReactiveTxContext) null);
+    }
+
+    public Multi<T> findAll(ReactiveTxContext ctx) {
+        return toMulti(readList(ctx, () -> "MATCH (n:" + label + ") RETURN n AS node", Map::of, true));
     }
 
     public Multi<T> findAll(Pageable pageable, Sortable sortable) {
-        String sortClause = (sortable != null) ? sortable.toCypher("n") : "";
-        String cypher = String.format("MATCH (n:%s) RETURN n %s SKIP $skip LIMIT $limit", label, sortClause);
-        Map<String, Object> params = Map.of(
-                "skip", pageable.page() * pageable.size(),
-                "limit", pageable.size());
-        return runReadQuery(null, cypher, params)
-                .plug(this::withRelations);
+        return findAll(null, pageable, sortable);
+    }
+
+    public Multi<T> findAll(ReactiveTxContext ctx, Pageable pageable, Sortable sortable) {
+        return toMulti(readList(ctx,
+                () -> "MATCH (n:" + label + ") RETURN n AS node " + sortClause(sortable) + " SKIP $skip LIMIT $limit",
+                () -> pageParameters(Map.of(), pageable), true));
     }
 
     public Uni<Paged<T>> findAllPaged(Pageable pageable, Sortable sortable) {
-        String sortClause = (sortable != null) ? sortable.toCypher("n") : "";
-        String cypher = String.format("MATCH (n:%s) RETURN n %s SKIP $skip LIMIT $limit", label, sortClause);
-        Map<String, Object> params = Map.of(
-                "skip", pageable.page() * pageable.size(),
-                "limit", pageable.size());
-
-        Uni<Long> countUni = count();
-        Uni<List<T>> contentUni = runReadQuery(null, cypher, params)
-                .plug(this::withRelations)
-                .collect().asList();
-
-        return Uni.combine().all().unis(contentUni, countUni)
-                .asTuple()
-                .map(tuple -> new Paged<>(
-                        tuple.getItem1(),
-                        tuple.getItem2(),
-                        pageable.page(),
-                        pageable.size()));
+        return findAllPaged(null, pageable, sortable);
     }
 
-    public Uni<Void> execute(String cypher, Map<String, Object> parameters) {
-        return runWriteQueryVoid(null, cypher, parameters);
-    }
-
-    public Uni<T> executeReturning(String cypher, Map<String, Object> parameters) {
-        return runWriteQuerySingle(null, cypher, parameters)
-                .flatMap(this::loadRelations);
-    }
-
-    public Multi<T> executeQuery(String cypher, Map<String, Object> parameters) {
-        return runQueryInternal(null, cypher, parameters, false)
-                .map(r -> entityMapper.map(r, resolveAlias(r)))
-                .plug(this::withRelations);
+    public Uni<Paged<T>> findAllPaged(ReactiveTxContext ctx, Pageable pageable, Sortable sortable) {
+        return paged(ctx, () -> PagedCypher.of("MATCH (n:" + label + ")", null, Map.of(), pageable, sortable,
+                entityMapper.getPropertyNames()), pageable);
     }
 
     public Uni<Long> count() {
-        return runScalarReadQuery(null, "MATCH (n:" + label + ") RETURN count(n) AS count", Map.of(),
+        return count(null);
+    }
+
+    public Uni<Long> count(ReactiveTxContext ctx) {
+        return queryScalar(ctx, "MATCH (n:" + label + ") RETURN count(n) AS count", Map.of(),
                 r -> r.get("count").asLong());
     }
 
-    public Uni<T> create(T entity) {
-        EntityWithRelations data = entityMapper.toDb(entity);
-        Object id = entityMapper.getNodeId(entity);
-
-        return runWriteQuerySingle(null, "CREATE (n:" + label + " $props) RETURN n",
-                Map.of("props", data.getProperties()))
-                .flatMap(saved -> persistRelationships(null, label, id, data.getRelationships(),
-                        data.getPersistableRelationshipKeys(), newVisitorContext()).replaceWith(saved));
-    }
-
-    /**
-     * Batch create multiple entities in a single transaction using UNWIND for optimal performance.
-     * Relationships are NOT persisted in batch mode.
-     *
-     * @param entities the entities to create
-     * @return Uni with list of created entities
-     */
-    public Uni<List<T>> createAllBatch(List<T> entities) {
-        if (entities == null || entities.isEmpty()) {
-            return Uni.createFrom().item(List.of());
-        }
-
-        List<Map<String, Object>> propsList = new java.util.ArrayList<>();
-        for (T entity : entities) {
-            EntityWithRelations data = entityMapper.toDb(entity);
-            propsList.add(data.getProperties());
-        }
-
-        String cypher = "UNWIND $batch AS props CREATE (n:" + label + ") SET n = props RETURN n AS node";
-        return runQueryInternal(null, cypher, Map.of("batch", propsList), false)
-                .map(r -> entityMapper.map(r, resolveAlias(r)))
-                .collect().asList();
-    }
-
-    /**
-     * Create multiple entities with relationship persistence.
-     * Uses a single transaction but creates entities sequentially.
-     *
-     * @param entities the entities to create
-     * @return Uni with list of created entities
-     */
-    public Uni<List<T>> createAll(List<T> entities) {
-        if (entities == null || entities.isEmpty()) {
-            return Uni.createFrom().item(List.of());
-        }
-
-        return Multi.createFrom().iterable(entities)
-                .onItem().transformToUniAndConcatenate(this::create)
-                .collect().asList();
-    }
-
-    /**
-     * Batch delete multiple entities by their IDs in a single query.
-     *
-     * @param ids the IDs of entities to delete
-     * @return Uni<Void>
-     */
-    public Uni<Void> deleteAllByIds(List<Object> ids) {
-        if (ids == null || ids.isEmpty()) {
-            return Uni.createFrom().voidItem();
-        }
-
-        List<Object> idValues = ids.stream()
-                .filter(id -> id != null)
-                .map(this::convertId)
-                .toList();
-
-        return runWriteQueryVoid(null,
-                "MATCH (n:" + label + ") WHERE n." + idProperty() + " IN $ids DETACH DELETE n",
-                Map.of("ids", idValues));
-    }
-
-    /**
-     * Batch merge multiple entities using UNWIND for optimal performance.
-     *
-     * @param entities the entities to merge
-     * @return Uni with list of merged entities
-     */
-    public Uni<List<T>> mergeAllBatch(List<T> entities) {
-        if (entities == null || entities.isEmpty()) {
-            return Uni.createFrom().item(List.of());
-        }
-
-        String idProp = entityMapper.getNodeIdPropertyName();
-        List<Map<String, Object>> propsList = new java.util.ArrayList<>();
-
-        for (T entity : entities) {
-            EntityWithRelations data = entityMapper.toDb(entity);
-            propsList.add(data.getProperties());
-        }
-
-        String cypher = "UNWIND $batch AS props " +
-                "MERGE (n:" + label + " {" + idProp + ": props." + idProp + "}) " +
-                "SET n += props " +
-                "RETURN n AS node";
-
-        return runQueryInternal(null, cypher, Map.of("batch", propsList), false)
-                .map(r -> entityMapper.map(r, resolveAlias(r)))
-                .collect().asList();
-    }
-
-    public Uni<T> update(T entity) {
-        Object id = entityMapper.getNodeId(entity);
-        EntityWithRelations data = entityMapper.toDb(entity);
-
-        return runWriteQuerySingle(null, "MATCH (n:" + label + " {" + idProperty() + ": $id}) SET n += $props RETURN n",
-                Map.of("id", convertId(id), "props", data.getProperties()))
-                .flatMap(updated -> persistRelationships(null, label, id, data.getRelationships(),
-                        data.getPersistableRelationshipKeys(), newVisitorContext()).replaceWith(updated));
-    }
-
-    public Uni<T> merge(T entity) {
-        Object id = entityMapper.getNodeId(entity);
-        EntityWithRelations data = entityMapper.toDb(entity);
-
-        return runWriteQuerySingle(null, "MERGE (n:" + label + " {" + idProperty() + ": $id}) SET n += $props RETURN n",
-                Map.of("id", convertId(id), "props", data.getProperties()))
-                .flatMap(merged -> persistRelationships(null, label, id, data.getRelationships(),
-                        data.getPersistableRelationshipKeys(), newVisitorContext()).replaceWith(merged));
-    }
-
-    public Uni<Void> delete(T entity) {
-        return deleteById(entityMapper.getNodeId(entity));
-    }
-
-    public Uni<Void> deleteById(Object id) {
-        return runWriteQueryVoid(null, "MATCH (n:" + label + " {" + idProperty() + ": $id}) DETACH DELETE n",
-                Map.of("id", convertId(id)));
-    }
-
     public Uni<Boolean> existsById(Object id) {
-        return runScalarReadQuery(null, "MATCH (n:" + label + " {" + idProperty() + ": $id}) RETURN count(n) > 0 AS exists",
-                Map.of("id", convertId(id)), r -> r.get("exists").asBoolean());
+        return existsById(null, id);
+    }
+
+    public Uni<Boolean> existsById(ReactiveTxContext ctx, Object id) {
+        return Uni.createFrom().deferred(() -> queryScalar(ctx,
+                matchById() + "RETURN count(n) > 0 AS exists", idParameter(id), r -> r.get("exists").asBoolean()));
     }
 
     public Uni<Boolean> exists(T entity) {
-        return existsById(entityMapper.getNodeId(entity));
+        return exists(null, entity);
+    }
+
+    public Uni<Boolean> exists(ReactiveTxContext ctx, T entity) {
+        return Uni.createFrom().deferred(() -> existsById(ctx, entityMapper.getNodeId(requireEntity(entity))));
     }
 
     public Multi<T> query(String cypher) {
-        return runReadQuery(null, cypher, Map.of())
-                .plug(this::withRelations);
+        return query(null, cypher, Map.of());
     }
 
     public Multi<T> query(String cypher, Map<String, Object> params) {
-        return runReadQuery(null, cypher, params)
-                .plug(this::withRelations);
+        return query(null, cypher, params);
+    }
+
+    public Multi<T> query(ReactiveTxContext ctx, String cypher, Map<String, Object> params) {
+        return toMulti(readList(ctx, () -> cypher, () -> params, true));
     }
 
     public Uni<T> querySingle(String cypher) {
-        return querySingle(cypher, Map.of());
+        return querySingle(null, cypher, Map.of());
     }
 
     public Uni<T> querySingle(String cypher, Map<String, Object> params) {
-        return runReadQuerySingle(null, cypher, params)
-                .flatMap(this::loadRelations);
+        return querySingle(null, cypher, params);
+    }
+
+    /**
+     * The first entity returned by the query, with relationships, or a {@code null} item if there is none.
+     */
+    public Uni<T> querySingle(ReactiveTxContext ctx, String cypher, Map<String, Object> params) {
+        return readList(ctx, () -> cypher, () -> params, true).map(list -> list.isEmpty() ? null : list.getFirst());
     }
 
     public Uni<Optional<T>> querySingleOptional(String cypher) {
@@ -398,10 +241,11 @@ public abstract class ReactiveRepository<T> {
     }
 
     public Uni<Optional<T>> querySingleOptional(String cypher, Map<String, Object> params) {
-        return runReadQuerySingle(null, cypher, params)
-                .flatMap(this::loadRelations)
-                .map(Optional::ofNullable)
-                .onItem().ifNull().continueWith(Optional.empty());
+        return querySingleOptional(null, cypher, params);
+    }
+
+    public Uni<Optional<T>> querySingleOptional(ReactiveTxContext ctx, String cypher, Map<String, Object> params) {
+        return querySingle(ctx, cypher, params).map(Optional::ofNullable);
     }
 
     public Multi<T> query(String cypher, Pageable pageable, Sortable sortable) {
@@ -409,248 +253,53 @@ public abstract class ReactiveRepository<T> {
     }
 
     public Multi<T> query(String cypher, Map<String, Object> parameters, Pageable pageable, Sortable sortable) {
-        String sortClause = (sortable != null) ? sortable.toCypher("n") : "";
-        String pagedCypher = String.format("%s %s SKIP $skip LIMIT $limit", cypher, sortClause);
-        Map<String, Object> params = new HashMap<>(parameters);
-        params.put("skip", pageable.page() * pageable.size());
-        params.put("limit", pageable.size());
-        return runReadQuery(null, pagedCypher, params)
-                .plug(this::withRelations);
+        return query(null, cypher, parameters, pageable, sortable);
+    }
+
+    public Multi<T> query(ReactiveTxContext ctx, String cypher, Map<String, Object> parameters, Pageable pageable,
+            Sortable sortable) {
+        return toMulti(readList(ctx, () -> cypher + " " + sortClause(sortable) + " SKIP $skip LIMIT $limit",
+                () -> pageParameters(parameters, pageable), true));
     }
 
     public Uni<Paged<T>> queryPaged(String baseCypher, Filter filter, Pageable pageable, Sortable sortable) {
         return queryPaged(baseCypher, filter, Map.of(), pageable, sortable);
     }
 
+    /**
+     * One page of the entities bound to {@code n} by the base query, filtered and sorted, with the total count,
+     * both read in one transaction.
+     *
+     * @param baseCypher the base query, binding {@code n} and returning nothing, e.g. {@code MATCH (n:Person)}
+     */
     public Uni<Paged<T>> queryPaged(String baseCypher, Filter filter, Map<String, Object> parameters,
             Pageable pageable, Sortable sortable) {
-        Filter.CypherFragment frag = (filter != null) ? filter.toCypher("n") : new Filter.CypherFragment("", Map.of());
-        String sortClause = (sortable != null) ? sortable.toCypher("n") : "";
-
-        Map<String, Object> allParams = new HashMap<>(parameters);
-        allParams.putAll(frag.params());
-        allParams.put("skip", pageable.page() * pageable.size());
-        allParams.put("limit", pageable.size());
-
-        // Single combined query for both count and content
-        String countCypher = String.format("%s %s RETURN count(n) AS count", baseCypher, frag.clause());
-        String pagedCypher = String.format("%s %s RETURN n AS node %s SKIP $skip LIMIT $limit",
-                baseCypher, frag.clause(), sortClause);
-
-        Uni<Long> countUni = runScalarReadQuery(null, countCypher, allParams, r -> r.get("count").asLong());
-        Uni<List<T>> contentUni = runReadQuery(null, pagedCypher, allParams)
-                .plug(this::withRelations)
-                .collect().asList();
-
-        return Uni.combine().all().unis(contentUni, countUni)
-                .asTuple()
-                .map(tuple -> new Paged<>(
-                        tuple.getItem1(),
-                        tuple.getItem2(),
-                        pageable.page(),
-                        pageable.size()));
+        return queryPaged(null, baseCypher, filter, parameters, pageable, sortable);
     }
 
-    public Uni<Paged<T>> queryPaged(String baseCypher, Map<String, Object> parameters, Pageable pageable, Sortable sortable) {
-        String sortClause = (sortable != null) ? sortable.toCypher("n") : "";
-        Map<String, Object> allParams = new HashMap<>(parameters);
-        allParams.put("skip", pageable.page() * pageable.size());
-        allParams.put("limit", pageable.size());
-
-        String countCypher = baseCypher + " RETURN count(n) AS count";
-        String pagedCypher = baseCypher + " RETURN n AS node " + sortClause + " SKIP $skip LIMIT $limit";
-
-        Uni<Long> countUni = runScalarReadQuery(null, countCypher, parameters, r -> r.get("count").asLong());
-        Uni<List<T>> contentUni = runReadQuery(null, pagedCypher, allParams)
-                .plug(this::withRelations)
-                .collect().asList();
-
-        return Uni.combine().all().unis(contentUni, countUni)
-                .asTuple()
-                .map(tuple -> new Paged<>(
-                        tuple.getItem1(),
-                        tuple.getItem2(),
-                        pageable.page(),
-                        pageable.size()));
+    public Uni<Paged<T>> queryPaged(ReactiveTxContext ctx, String baseCypher, Filter filter,
+            Map<String, Object> parameters, Pageable pageable, Sortable sortable) {
+        return paged(ctx,
+                () -> PagedCypher.of(baseCypher, filter, parameters, pageable, sortable, entityMapper.getPropertyNames()),
+                pageable);
     }
 
-    public <R> Uni<R> queryScalar(String cypher, Function<Record, R> mapper) {
-        return queryScalar(null, cypher, Map.of(), mapper);
+    public Uni<Paged<T>> queryPaged(String baseCypher, Map<String, Object> parameters, Pageable pageable,
+            Sortable sortable) {
+        return queryPaged(baseCypher, null, parameters, pageable, sortable);
     }
 
-    public <R> Uni<R> queryScalar(String cypher,
-            Map<String, Object> parameters,
-            Function<Record, R> mapper) {
-        return runScalarReadQuery(null, cypher, parameters, mapper);
-    }
-
-    public <R> Uni<List<R>> queryScalarList(String cypher,
-            Map<String, Object> parameters,
-            Function<Record, R> mapper) {
-        return runQueryInternal(null, cypher, parameters, true)
-                .map(mapper)
-                .collect().asList()
-                .onFailure().transform(t -> Neo4jExceptionTranslator.translate(t, "Failed to execute scalar list query"));
-    }
-
-    public <R> Uni<R> executeScalar(String cypher,
-            Map<String, Object> parameters,
-            Function<Record, R> mapper) {
-        return runQueryInternal(null, cypher, parameters, false)
-                .map(mapper)
-                .toUni()
-                .onFailure().transform(t -> Neo4jExceptionTranslator.translate(t, "Failed to execute write scalar query"));
-    }
-
-    public <R> Uni<List<R>> executeScalarList(String cypher,
-            Map<String, Object> parameters,
-            Function<Record, R> mapper) {
-        return runQueryInternal(null, cypher, parameters, false)
-                .map(mapper)
-                .collect().asList()
-                .onFailure().transform(t -> Neo4jExceptionTranslator.translate(t, "Failed to execute write scalar list query"));
-    }
-
-    // ----------------------------------------------------------
-    // Public Repository API (transactional overloads using ReactiveTxContext)
-    // ----------------------------------------------------------
-
-    public Uni<T> findById(ReactiveTxContext ctx, Object id) {
-        return runReadQuerySingle(ctx, "MATCH (n:" + label + " {" + idProperty() + ": $id}) RETURN n",
-                Map.of("id", convertId(id)))
-                .flatMap(e -> loadRelations(ctx, e));
-    }
-
-    public Multi<T> findAll(ReactiveTxContext ctx) {
-        return runReadQuery(ctx, "MATCH (n:" + label + ") RETURN n", Map.of())
-                .plug(this::withRelations);
-    }
-
-    public Uni<T> create(ReactiveTxContext ctx, T entity) {
-        EntityWithRelations data = entityMapper.toDb(entity);
-        Object id = entityMapper.getNodeId(entity);
-
-        return runWriteQuerySingle(ctx, "CREATE (n:" + label + " $props) RETURN n",
-                Map.of("props", data.getProperties()))
-                .flatMap(saved -> persistRelationships(ctx, label, id, data.getRelationships(),
-                        data.getPersistableRelationshipKeys(), newVisitorContext()).replaceWith(saved));
-    }
-
-    public Uni<T> update(ReactiveTxContext ctx, T entity) {
-        Object id = entityMapper.getNodeId(entity);
-        EntityWithRelations data = entityMapper.toDb(entity);
-
-        return runWriteQuerySingle(ctx, "MATCH (n:" + label + " {" + idProperty() + ": $id}) SET n += $props RETURN n",
-                Map.of("id", convertId(id), "props", data.getProperties()))
-                .flatMap(updated -> persistRelationships(ctx, label, id, data.getRelationships(),
-                        data.getPersistableRelationshipKeys(), newVisitorContext()).replaceWith(updated));
-    }
-
-    public Uni<T> merge(ReactiveTxContext ctx, T entity) {
-        Object id = entityMapper.getNodeId(entity);
-        EntityWithRelations data = entityMapper.toDb(entity);
-
-        return runWriteQuerySingle(ctx, "MERGE (n:" + label + " {" + idProperty() + ": $id}) SET n += $props RETURN n",
-                Map.of("id", convertId(id), "props", data.getProperties()))
-                .flatMap(merged -> persistRelationships(ctx, label, id, data.getRelationships(),
-                        data.getPersistableRelationshipKeys(), newVisitorContext()).replaceWith(merged));
-    }
-
-    public Uni<Void> delete(ReactiveTxContext ctx, T entity) {
-        return deleteById(ctx, entityMapper.getNodeId(entity));
-    }
-
-    public Uni<Void> deleteById(ReactiveTxContext ctx, Object id) {
-        return runWriteQueryVoid(ctx, "MATCH (n:" + label + " {" + idProperty() + ": $id}) DETACH DELETE n",
-                Map.of("id", convertId(id)));
-    }
-
-    public Uni<Boolean> existsById(ReactiveTxContext ctx, Object id) {
-        return runScalarReadQuery(ctx, "MATCH (n:" + label + " {" + idProperty() + ": $id}) RETURN count(n) > 0 AS exists",
-                Map.of("id", convertId(id)), r -> r.get("exists").asBoolean());
-    }
-
-    public Multi<T> query(ReactiveTxContext ctx, String cypher, Map<String, Object> params) {
-        return runReadQuery(ctx, cypher, params)
-                .plug(this::withRelations);
-    }
-
-    public Uni<T> querySingle(ReactiveTxContext ctx, String cypher, Map<String, Object> params) {
-        return runReadQuerySingle(ctx, cypher, params)
-                .flatMap(e -> loadRelations(ctx, e));
-    }
-
-    public Uni<T> executeReturning(ReactiveTxContext ctx, String cypher, Map<String, Object> params) {
-        return runWriteQuerySingle(ctx, cypher, params)
-                .flatMap(e -> loadRelations(ctx, e));
-    }
-
-    public Uni<Void> execute(ReactiveTxContext ctx, String cypher, Map<String, Object> params) {
-        return runWriteQueryVoid(ctx, cypher, params);
-    }
-
-    public <R> Uni<R> queryScalar(ReactiveTxContext ctx, String cypher, Map<String, Object> parameters,
-            Function<Record, R> mapper) {
-        return runScalarReadQuery(ctx, cypher, parameters, mapper);
-    }
-
-    // ----------------------------------------------------------
-    // Relations
-    // ----------------------------------------------------------
-
-    /**
-     * Loads the relationships of the given root entities in batches (one query per relationship field
-     * and traversal level) with a fresh traversal context, then applies the post-load converters.
-     */
-    protected Uni<List<T>> loadRelationsBatch(List<T> entities) {
-        if (entities.isEmpty()) {
-            return Uni.createFrom().item(entities);
-        }
-        Uni<List<T>> loaded = (relationLoader != null && relationVisitor != null)
-                ? relationLoader.loadRelations(entities, 0, newVisitorContext())
-                : Uni.createFrom().item(entities);
-        return loaded.invoke(list -> list.forEach(entityMapper::applyPostLoadConverters));
-    }
-
-    /**
-     * Loads the relationships of a single root entity.
-     */
-    protected Uni<T> loadRelations(T entity) {
-        if (entity == null) {
-            return Uni.createFrom().nullItem();
-        }
-        return loadRelationsBatch(List.of(entity)).replaceWith(entity);
-    }
-
-    /**
-     * Loads the relationships of a stream of root entities in batches of {@link #ROOT_BATCH_SIZE}, keeping
-     * the stream order and bounding memory for large results.
-     */
-    private Multi<T> withRelations(Multi<T> roots) {
-        return roots.group().intoLists().of(ROOT_BATCH_SIZE)
-                .onItem().transformToUniAndConcatenate(this::loadRelationsBatch)
-                .onItem().<T> disjoint();
-    }
-
-    /**
-     * Runs a relationship query for a batch of source ids and groups the mapped targets by source id.
-     * Used by the generated relation loaders.
-     *
-     * @param cypher the query; takes {@code $ids} and returns {@code __src} (source id) and {@code node}
-     * @param sourceIds the ids of the source entities
-     * @return the related entities per source id key (see {@link RelationBatch#key(Object)})
-     */
-    public Uni<Map<Object, List<T>>> queryRelated(String cypher, List<Object> sourceIds) {
-        return Multi.createFrom().iterable(RelationBatch.chunks(sourceIds))
-                .onItem().transformToMultiAndConcatenate(chunk -> runQueryInternal(null, cypher, Map.of("ids", chunk), true))
-                .collect().<Map<Object, List<T>>> in(HashMap::new, (related, rec) -> related
-                        .computeIfAbsent(RelationBatch.key(rec.get("__src").asObject()), k -> new java.util.ArrayList<>())
-                        .add(entityMapper.map(rec, "node")));
-    }
-
-    // Overload for transactional flow: no change in traversal, just returning same Uni
-    protected Uni<T> loadRelations(ReactiveTxContext ctx, T entity) {
-        return loadRelations(entity);
+    private Uni<Paged<T>> paged(ReactiveTxContext ctx, java.util.function.Supplier<PagedCypher> queries,
+            Pageable pageable) {
+        return Uni.createFrom().deferred(() -> {
+            PagedCypher query = queries.get();
+            return inRead(ctx, tx -> records(tx, query.countQuery(), query.countParameters())
+                    .map(rows -> rows.getFirst().get("count").asLong())
+                    .chain(total -> records(tx, query.contentQuery(), query.contentParameters())
+                            .map(this::mapAll)
+                            .chain(content -> loadRelations(tx, content))
+                            .map(content -> new Paged<>(content, total, pageable.page(), pageable.size()))));
+        });
     }
 
     /**
@@ -661,308 +310,447 @@ public abstract class ReactiveRepository<T> {
      * @return the mapped entities, relationships not loaded
      */
     public Multi<T> queryWithoutRelations(String cypher, Map<String, Object> params) {
-        return runReadQuery(null, cypher, params);
+        return queryWithoutRelations(null, cypher, params);
     }
 
-    // ----------------------------------------------------------
-    // Internals (query execution) - dual path: with ctx (tx.run) OR standalone (session resource)
-    // ----------------------------------------------------------
-
-    private static Function<ReactiveSession, Uni<Void>> closeSession() {
-        return session -> Uni.createFrom().publisher(session.close())
-                .replaceWithVoid()
-                .onFailure()
-                .invoke(throwable -> LOG.error("Failed to close Neo4j session", throwable));
+    public Multi<T> queryWithoutRelations(ReactiveTxContext ctx, String cypher, Map<String, Object> params) {
+        return toMulti(Uni.createFrom().deferred(
+                () -> inRead(ctx, tx -> records(tx, cypher, params).map(this::mapAll)
+                        .invoke(list -> list.forEach(entityMapper::applyPostLoadConverters)))));
     }
 
-    // -------- Read (list) --------
-    private Multi<T> runReadQuery(ReactiveTxContext ctx, String cypher, Map<String, Object> params) {
-        return runQueryInternal(ctx, cypher, params, true)
-                .map(r -> entityMapper.map(r, resolveAlias(r)));
+    public <R> Uni<R> queryScalar(String cypher, Function<Record, R> mapper) {
+        return queryScalar(null, cypher, Map.of(), mapper);
     }
 
-    // -------- Read (single) --------
-    private Uni<T> runReadQuerySingle(ReactiveTxContext ctx, String cypher, Map<String, Object> params) {
-        return runReadQuery(ctx, cypher, params).toUni();
+    public <R> Uni<R> queryScalar(String cypher, Map<String, Object> parameters, Function<Record, R> mapper) {
+        return queryScalar(null, cypher, parameters, mapper);
     }
 
-    // -------- Write (single returning) --------
-    private Uni<T> runWriteQuerySingle(ReactiveTxContext ctx, String cypher, Map<String, Object> params) {
-        return runQueryInternal(ctx, cypher, params, false)
-                .collect().asList()
-                .map(records -> records.isEmpty()
-                        ? null
-                        : entityMapper.map(records.get(0), resolveAlias(records.get(0))));
-    }
-
-    // -------- Write (void) --------
-    private Uni<Void> runWriteQueryVoid(ReactiveTxContext ctx, String cypher, Map<String, Object> params) {
-        if (ctx != null) {
-            var result = ctx.getTx().run(cypher, Values.value(params));
-            return Multi.createFrom().publisher(result)
-                    .flatMap(ReactiveResult::consume)
-                    .toUni()
-                    .replaceWithVoid()
-                    .onFailure().transform(t -> Neo4jExceptionTranslator.translate(t, "Failed to execute write query"));
-        }
-        // fallback: open/close per call
-        return Multi.createFrom().resource(
-                () -> driver.session(ReactiveSession.class, Neo4jSessions.write(driver)),
-                session -> session.executeWrite(tx -> {
-                    var result = tx.run(cypher, Values.value(params));
-                    return Multi.createFrom().publisher(result)
-                            .flatMap(ReactiveResult::consume)
-                            .flatMap(ignore -> Multi.createFrom().item((Void) null));
-                }))
-                .withFinalizer(closeSession())
-                .toUni()
-                .onFailure().transform(t -> Neo4jExceptionTranslator.translate(t, "Failed to execute write query"));
-    }
-
-    // -------- Scalar --------
-    private <R> Uni<R> runScalarReadQuery(ReactiveTxContext ctx, String cypher, Map<String, Object> params,
+    /**
+     * Maps the first record of a read query, or emits a {@code null} item if there is none.
+     */
+    public <R> Uni<R> queryScalar(ReactiveTxContext ctx, String cypher, Map<String, Object> parameters,
             Function<Record, R> mapper) {
-        if (ctx != null) {
-            var result = ctx.getTx().run(cypher, Values.value(params));
-            return Multi.createFrom().publisher(result)
-                    .onItem().transformToMultiAndConcatenate(ReactiveResult::records)
-                    .map(mapper)
-                    .toUni()
-                    .onFailure().transform(t -> Neo4jExceptionTranslator.translate(t, "Failed to execute scalar query"));
-        }
-        // fallback: open/close per call
-        return Multi.createFrom().resource(
-                () -> driver.session(ReactiveSession.class, Neo4jSessions.read(driver)),
-                session -> session.executeRead(tx -> {
-                    var result = tx.run(cypher, Values.value(params));
-                    return Multi.createFrom().publisher(result)
-                            .onItem().transformToMultiAndConcatenate(ReactiveResult::records)
-                            .map(mapper);
-                }))
-                .withFinalizer(closeSession())
-                .toUni()
-                .onFailure().transform(t -> Neo4jExceptionTranslator.translate(t, "Failed to execute scalar query"));
+        return Uni.createFrom().deferred(() -> inRead(ctx, tx -> records(tx, cypher, parameters)))
+                .map(rows -> rows.isEmpty() ? null : mapper.apply(rows.getFirst()));
     }
 
-    // -------- Internal main runner --------
-    private Multi<Record> runQueryInternal(ReactiveTxContext ctx, String cypher, Map<String, Object> params, boolean readOnly) {
-        if (ctx != null) {
-            var result = ctx.getTx().run(cypher, Values.value(params));
-            return Multi.createFrom().publisher(result)
-                    .onItem().transformToMultiAndConcatenate(ReactiveResult::records)
-                    .onFailure().transform(t -> Neo4jExceptionTranslator.translate(t, "Failed to execute query"));
-        }
-        // fallback: open/close per call
-        return Multi.createFrom().resource(
-                () -> driver.session(ReactiveSession.class,
-                        readOnly ? Neo4jSessions.read(driver) : Neo4jSessions.write(driver)),
-                session -> {
-                    if (readOnly) {
-                        return session.executeRead(tx -> Multi.createFrom().publisher(tx.run(cypher, Values.value(params)))
-                                .onItem().transformToMultiAndConcatenate(ReactiveResult::records));
-                    } else {
-                        return session.executeWrite(tx -> Multi.createFrom().publisher(tx.run(cypher, Values.value(params)))
-                                .onItem().transformToMultiAndConcatenate(ReactiveResult::records));
-                    }
-                })
-                .withFinalizer(closeSession())
-                .onFailure().transform(t -> Neo4jExceptionTranslator.translate(t, "Failed to execute query"));
+    public <R> Uni<List<R>> queryScalarList(String cypher, Map<String, Object> parameters, Function<Record, R> mapper) {
+        return queryScalarList(null, cypher, parameters, mapper);
+    }
+
+    public <R> Uni<List<R>> queryScalarList(ReactiveTxContext ctx, String cypher, Map<String, Object> parameters,
+            Function<Record, R> mapper) {
+        return Uni.createFrom().deferred(() -> inRead(ctx, tx -> records(tx, cypher, parameters)))
+                .map(rows -> mapRows(rows, mapper));
     }
 
     // ----------------------------------------------------------
-    // Relationship persistence – uses SAME tx when ctx provided
+    // Writes
     // ----------------------------------------------------------
 
-    private Uni<Void> persistRelationships(ReactiveTxContext ctx, String sourceLabel, Object fromId,
-            List<RelationshipData> relationships, Set<String> declaredKeys,
-            ReactiveRelationVisitor.VisitorContext visitorContext) {
-        final List<RelationshipData> rels = (relationships != null) ? relationships : List.of();
-        final Set<String> relationshipTypes = (declaredKeys != null) ? declaredKeys : Set.of();
+    public Uni<Void> execute(String cypher, Map<String, Object> parameters) {
+        return execute(null, cypher, parameters);
+    }
 
-        // Proceed when there is anything to persist OR any declared relationship type to clear, so
-        // that emptied relations are detached from the DB (issue #69).
-        if (fromId == null || (rels.isEmpty() && relationshipTypes.isEmpty())) {
+    public Uni<Void> execute(ReactiveTxContext ctx, String cypher, Map<String, Object> params) {
+        return Uni.createFrom().deferred(() -> inWrite(ctx, tx -> consume(tx, cypher, params)));
+    }
+
+    public Uni<T> executeReturning(String cypher, Map<String, Object> parameters) {
+        return executeReturning(null, cypher, parameters);
+    }
+
+    /**
+     * Runs a write query and returns the first entity it returns, with relationships loaded in the same
+     * transaction, or a {@code null} item if it returns none.
+     */
+    public Uni<T> executeReturning(ReactiveTxContext ctx, String cypher, Map<String, Object> params) {
+        return readList(ctx, () -> cypher, () -> params, false).map(list -> list.isEmpty() ? null : list.getFirst());
+    }
+
+    public Multi<T> executeQuery(String cypher, Map<String, Object> parameters) {
+        return executeQuery(null, cypher, parameters);
+    }
+
+    public Multi<T> executeQuery(ReactiveTxContext ctx, String cypher, Map<String, Object> parameters) {
+        return toMulti(readList(ctx, () -> cypher, () -> parameters, false));
+    }
+
+    /**
+     * Maps the first record of a write query, or emits a {@code null} item if there is none. The whole result
+     * is consumed before the transaction commits.
+     */
+    public <R> Uni<R> executeScalar(String cypher, Map<String, Object> parameters, Function<Record, R> mapper) {
+        return executeScalar(null, cypher, parameters, mapper);
+    }
+
+    public <R> Uni<R> executeScalar(ReactiveTxContext ctx, String cypher, Map<String, Object> parameters,
+            Function<Record, R> mapper) {
+        return Uni.createFrom().deferred(() -> inWrite(ctx, tx -> records(tx, cypher, parameters)))
+                .map(rows -> rows.isEmpty() ? null : mapper.apply(rows.getFirst()));
+    }
+
+    public <R> Uni<List<R>> executeScalarList(String cypher, Map<String, Object> parameters,
+            Function<Record, R> mapper) {
+        return executeScalarList(null, cypher, parameters, mapper);
+    }
+
+    public <R> Uni<List<R>> executeScalarList(ReactiveTxContext ctx, String cypher, Map<String, Object> parameters,
+            Function<Record, R> mapper) {
+        return Uni.createFrom().deferred(() -> inWrite(ctx, tx -> records(tx, cypher, parameters)))
+                .map(rows -> mapRows(rows, mapper));
+    }
+
+    /**
+     * Creates the entity and its relationships in one transaction. Related entities that already exist are
+     * only linked (see {@link GraphWritePlan}).
+     *
+     * @return the given entity, with its generated id set
+     */
+    public Uni<T> create(T entity) {
+        return create(null, entity);
+    }
+
+    public Uni<T> create(ReactiveTxContext ctx, T entity) {
+        return save(ctx, GraphWritePlan.Mode.CREATE, true, () -> List.of(requireEntity(entity)))
+                .map(List::getFirst);
+    }
+
+    /**
+     * Creates the entities in one transaction with batched statements. Relationships are NOT persisted - use
+     * {@link #createAll(List)} for that.
+     *
+     * @return the given entities, with their generated ids set
+     */
+    public Uni<List<T>> createAllBatch(List<T> entities) {
+        return createAllBatch(null, entities);
+    }
+
+    public Uni<List<T>> createAllBatch(ReactiveTxContext ctx, List<T> entities) {
+        return save(ctx, GraphWritePlan.Mode.CREATE, false, () -> entities);
+    }
+
+    /**
+     * Creates the entities with their relationships in one transaction with batched statements.
+     *
+     * @return the given entities, with their generated ids set
+     */
+    public Uni<List<T>> createAll(List<T> entities) {
+        return createAll(null, entities);
+    }
+
+    public Uni<List<T>> createAll(ReactiveTxContext ctx, List<T> entities) {
+        return save(ctx, GraphWritePlan.Mode.CREATE, true, () -> entities);
+    }
+
+    /**
+     * Merges (creates or updates by id) the entities in one transaction. Relationships are NOT persisted.
+     *
+     * @return the given entities
+     */
+    public Uni<List<T>> mergeAllBatch(List<T> entities) {
+        return mergeAllBatch(null, entities);
+    }
+
+    public Uni<List<T>> mergeAllBatch(ReactiveTxContext ctx, List<T> entities) {
+        return save(ctx, GraphWritePlan.Mode.MERGE, false, () -> entities);
+    }
+
+    /**
+     * Updates the entity and reconciles its relationships in one transaction, like the blocking
+     * {@link Repository#update(Object)}.
+     *
+     * @return the given entity
+     * @throws NotFoundRepositoryException (as failure) if no node with the entity's id exists
+     */
+    public Uni<T> update(T entity) {
+        return update(null, entity);
+    }
+
+    public Uni<T> update(ReactiveTxContext ctx, T entity) {
+        return save(ctx, GraphWritePlan.Mode.UPDATE, true, () -> List.of(requireId(entity))).map(List::getFirst);
+    }
+
+    /**
+     * Creates or updates the entity (by id) and reconciles its relationships in one transaction.
+     *
+     * @return the given entity
+     */
+    public Uni<T> merge(T entity) {
+        return merge(null, entity);
+    }
+
+    public Uni<T> merge(ReactiveTxContext ctx, T entity) {
+        return save(ctx, GraphWritePlan.Mode.MERGE, true, () -> List.of(requireId(entity))).map(List::getFirst);
+    }
+
+    public Uni<Void> delete(T entity) {
+        return delete(null, entity);
+    }
+
+    public Uni<Void> delete(ReactiveTxContext ctx, T entity) {
+        return Uni.createFrom().deferred(() -> deleteById(ctx, entityMapper.getNodeId(requireEntity(entity))));
+    }
+
+    public Uni<Void> deleteById(Object id) {
+        return deleteById(null, id);
+    }
+
+    public Uni<Void> deleteById(ReactiveTxContext ctx, Object id) {
+        return Uni.createFrom().deferred(
+                () -> inWrite(ctx, tx -> consume(tx, matchById() + "DETACH DELETE n", idParameter(id))));
+    }
+
+    /**
+     * Deletes the entities with the given ids, with their relationships, in one transaction.
+     */
+    public Uni<Void> deleteAllByIds(List<Object> ids) {
+        return deleteAllByIds(null, ids);
+    }
+
+    public Uni<Void> deleteAllByIds(ReactiveTxContext ctx, List<Object> ids) {
+        if (ids == null || ids.isEmpty()) {
             return Uni.createFrom().voidItem();
         }
-
-        if (relationVisitor == null) {
-            return Uni.createFrom().failure(
-                    new IllegalStateException("RelationVisitor is required but not available"));
-        }
-
-        return relationVisitor.markPersisted(sourceLabel, fromId, visitorContext)
-                .flatMap(wasMarked -> {
-                    if (!wasMarked) {
-                        return Uni.createFrom().voidItem();
-                    }
-
-                    // First, delete all existing edges of every declared persistable relationship
-                    // type so that both updated and removed relationships are detached.
-                    return Multi.createFrom().iterable(relationshipTypes)
-                            .onItem().transformToUniAndMerge(typeKey -> {
-                                // Key format: type|DIRECTION|targetLabel. Scoping the delete to the
-                                // target label lets relationships sharing a type but pointing to
-                                // different node types be cleared independently (issue #60).
-                                String[] parts = typeKey.split("\\|", 3);
-                                String relType = CypherIdentifier.requireValidIdentifier(parts[0]);
-                                String direction = parts[1];
-                                String targetLabel = CypherIdentifier.requireValidIdentifier(parts[2]);
-
-                                String deleteQuery = switch (direction) {
-                                    case "OUTGOING" ->
-                                        "MATCH (n:" + sourceLabel + " {" + idProperty() + ": $id})-[r:" + relType + "]->(:"
-                                                + targetLabel
-                                                + ") DELETE r";
-                                    case "INCOMING" ->
-                                        "MATCH (n:" + sourceLabel + " {" + idProperty() + ": $id})<-[r:" + relType + "]-(:"
-                                                + targetLabel
-                                                + ") DELETE r";
-                                    case "UNDIRECTED" ->
-                                        "MATCH (n:" + sourceLabel + " {" + idProperty() + ": $id})-[r:" + relType + "]-(:"
-                                                + targetLabel
-                                                + ") DELETE r";
-                                    case "BOTH" ->
-                                        // For BOTH direction, delete both outgoing and incoming relationships
-                                        "MATCH (n:" + sourceLabel + " {" + idProperty() + ": $id})-[r:" + relType + "]-(:"
-                                                + targetLabel
-                                                + ") DELETE r";
-                                    default -> null;
-                                };
-
-                                if (deleteQuery != null) {
-                                    return runWriteQueryVoid(ctx, deleteQuery, Map.of("id", convertId(fromId)));
-                                } else {
-                                    return Uni.createFrom().voidItem();
-                                }
-                            })
-                            .collect().asList()
-                            .flatMap(ignore -> Multi.createFrom().iterable(rels)
-                                    .onItem().transformToUniAndMerge(rel -> {
-                                        if (rel.getMode() == de.prgrm.quarkus.neo4j.ogm.runtime.enums.RelationshipMode.FETCH_ONLY) {
-                                            return Uni.createFrom().voidItem();
-                                        }
-
-                                        EntityWithRelations target = rel.getTarget();
-                                        if (target == null) {
-                                            return Uni.createFrom().voidItem();
-                                        }
-
-                                        @SuppressWarnings("unchecked")
-                                        ReactiveRepository<Object> targetRepo = (ReactiveRepository<Object>) reactiveRegistry
-                                                .getReactiveRepository(target.getEntityType());
-
-                                        if (targetRepo == null) {
-                                            return Uni.createFrom().voidItem();
-                                        }
-
-                                        String idPropertyName = targetRepo.getEntityMapper().getNodeIdPropertyName();
-                                        Object targetEntityId = target.getProperties().get(idPropertyName);
-
-                                        if (targetEntityId != null) {
-                                            return relationVisitor
-                                                    .wasPersisted(targetRepo.label, targetEntityId, visitorContext)
-                                                    .flatMap(wasPersisted -> {
-                                                        if (!wasPersisted) {
-                                                            return targetRepo.createInternal(ctx, target, visitorContext)
-                                                                    .invoke(saved -> {
-                                                                        Object id = targetRepo.getEntityMapper()
-                                                                                .getNodeId(saved);
-                                                                        rel.setTargetId(id);
-                                                                    })
-                                                                    .replaceWithVoid();
-                                                        } else {
-                                                            // Entity bereits persistiert -> verwende nur die ID
-                                                            rel.setTargetId(targetEntityId);
-                                                            return Uni.createFrom().voidItem();
-                                                        }
-                                                    });
-                                        } else {
-                                            return targetRepo.createInternal(ctx, target, visitorContext)
-                                                    .invoke(saved -> {
-                                                        Object id = targetRepo.getEntityMapper().getNodeId(saved);
-                                                        rel.setTargetId(id);
-                                                    })
-                                                    .replaceWithVoid();
-                                        }
-                                    })
-                                    .collect().asList()
-                                    .flatMap(ignored -> Multi.createFrom().iterable(rels)
-                                            .onItem().transformToUniAndMerge(rel -> {
-                                                Object toId = rel.getTargetId();
-                                                if (toId == null) {
-                                                    return Uni.createFrom().voidItem();
-                                                }
-
-                                                EntityWithRelations target = rel.getTarget();
-                                                if (target == null) {
-                                                    return Uni.createFrom().voidItem();
-                                                }
-
-                                                @SuppressWarnings("unchecked")
-                                                ReactiveRepository<Object> targetRepo = (ReactiveRepository<Object>) reactiveRegistry
-                                                        .getReactiveRepository(target.getEntityType());
-
-                                                if (targetRepo == null) {
-                                                    return Uni.createFrom().voidItem();
-                                                }
-
-                                                String targetLabel = targetRepo.label;
-                                                String sourceIdProperty = idProperty();
-                                                String targetIdProperty = targetRepo.idProperty();
-
-                                                Map<String, Object> params = Map.of(
-                                                        "from", convertId(fromId),
-                                                        "to", convertId(toId));
-
-                                                // Relationship type is concatenated into the query.
-                                                CypherIdentifier.requireValidIdentifier(rel.getType());
-
-                                                String query = switch (rel.getDirection()) {
-                                                    case OUTGOING ->
-                                                        "MATCH (a:" + sourceLabel + " {" + sourceIdProperty + ": $from}), " +
-                                                                "      (b:" + targetLabel + " {" + targetIdProperty + ": $to}) "
-                                                                +
-                                                                "MERGE (a)-[:" + rel.getType() + "]->(b)";
-                                                    case INCOMING ->
-                                                        "MATCH (a:" + sourceLabel + " {" + sourceIdProperty + ": $from}), " +
-                                                                "      (b:" + targetLabel + " {" + targetIdProperty + ": $to}) "
-                                                                +
-                                                                "MERGE (a)<-[:" + rel.getType() + "]-(b)";
-                                                    case UNDIRECTED ->
-                                                        "MATCH (a:" + sourceLabel + " {" + sourceIdProperty + ": $from}), " +
-                                                                "      (b:" + targetLabel + " {" + targetIdProperty + ": $to}) "
-                                                                +
-                                                                "MERGE (a)-[:" + rel.getType() + "]-(b)";
-                                                    case BOTH ->
-                                                        throw new UnsupportedOperationException(
-                                                                "BOTH direction not yet implemented for reactive");
-                                                    default ->
-                                                        throw new UnsupportedOperationException(
-                                                                "Unsupported direction: " + rel.getDirection());
-                                                };
-
-                                                return runWriteQueryVoid(ctx, query, params);
-                                            })
-                                            .collect().asList()
-                                            .replaceWithVoid()));
-                });
+        return Uni.createFrom().deferred(() -> {
+            List<Object> values = new ArrayList<>(ids.size());
+            for (Object id : ids) {
+                if (id != null) {
+                    values.add(convertId(id));
+                }
+            }
+            String cypher = "UNWIND $ids AS id MATCH (n:" + label + " {" + idProperty() + ": id}) DETACH DELETE n";
+            return inWrite(ctx, tx -> Multi.createFrom().iterable(RelationBatch.chunks(values))
+                    .onItem().transformToUniAndConcatenate(chunk -> consume(tx, cypher, Map.of("ids", chunk)))
+                    .collect().last());
+        });
     }
 
-    private Uni<T> createInternal(ReactiveTxContext ctx, EntityWithRelations entity,
-            ReactiveRelationVisitor.VisitorContext visitorContext) {
+    private T requireEntity(T entity) {
+        if (entity == null) {
+            throw new IllegalArgumentException("Entity must not be null");
+        }
+        return entity;
+    }
 
-        String idProp = entityMapper.getNodeIdPropertyName();
-        String cypher = "MERGE (n:" + label + " {" + idProp + ": $props." + idProp + "}) " +
-                "SET n += $props RETURN n";
+    private T requireId(T entity) {
+        if (entityMapper.getNodeId(requireEntity(entity)) == null) {
+            throw new IllegalArgumentException("Entity ID must not be null");
+        }
+        return entity;
+    }
 
-        return runWriteQuerySingle(ctx, cypher, Map.of("props", entity.getProperties()))
-                .flatMap(saved -> persistRelationships(ctx,
-                        label,
-                        entityMapper.getNodeId(saved),
-                        entity.getRelationships(),
-                        entity.getPersistableRelationshipKeys(),
-                        visitorContext)
-                        .replaceWith(saved));
+    private Uni<List<T>> save(ReactiveTxContext ctx, GraphWritePlan.Mode mode, boolean withRelationships,
+            java.util.function.Supplier<List<T>> entities) {
+        return Uni.createFrom().deferred(() -> {
+            List<T> input = entities.get();
+            if (input == null || input.isEmpty()) {
+                return Uni.createFrom().item(List.<T> of());
+            }
+            List<EntityWithRelations> data = new ArrayList<>(input.size());
+            for (T entity : input) {
+                data.add(entityMapper.toDb(requireEntity(entity)));
+            }
+            GraphWritePlan plan = GraphWritePlan.of(mode, withRelationships, label, idProperty(), data,
+                    reactiveRegistry.mappers());
+            List<T> result = new ArrayList<>(input);
+            return inWrite(ctx, tx -> execute(tx, plan)).replaceWith(result);
+        });
+    }
+
+    private Uni<Void> execute(ReactiveQueryRunner tx, GraphWritePlan plan) {
+        Set<String> existing = new HashSet<>();
+        Uni<Void> chain = Uni.createFrom().voidItem();
+        for (GraphWritePlan.Statement query : plan.existenceQueries()) {
+            chain = chain.chain(() -> records(tx, query.cypher(), query.parameters())
+                    .invoke(rows -> rows.forEach(rec -> existing
+                            .add(GraphWritePlan.existingKey(rec.get("label").asString(), rec.get("id").asObject()))))
+                    .replaceWithVoid());
+        }
+        // the writes depend on the result of the existence queries
+        return chain.chain(() -> {
+            Uni<Void> writes = Uni.createFrom().voidItem();
+            for (GraphWritePlan.Statement statement : plan.writes(existing)) {
+                if (statement.expectedCount() >= 0) {
+                    writes = writes.chain(() -> records(tx, statement.cypher(), statement.parameters())
+                            .invoke(rows -> {
+                                if (rows.getFirst().get("count").asLong() < statement.expectedCount()) {
+                                    throw new NotFoundRepositoryException(getEntityType().getSimpleName() + " not found");
+                                }
+                            })
+                            .replaceWithVoid());
+                } else {
+                    writes = writes.chain(() -> consume(tx, statement.cypher(), statement.parameters()));
+                }
+            }
+            return writes;
+        });
+    }
+
+    // ----------------------------------------------------------
+    // Relations
+    // ----------------------------------------------------------
+
+    /**
+     * Loads the relationships of the given entities in the given transaction, breadth-first and batched (one
+     * query per relationship field and traversal level), then applies the post-load converters.
+     */
+    private Uni<List<T>> loadRelations(ReactiveQueryRunner tx, List<T> entities) {
+        if (entities.isEmpty()) {
+            return Uni.createFrom().item(entities);
+        }
+        Uni<List<T>> loaded;
+        if (relationLoader != null && relationVisitor != null) {
+            ReactiveRelationVisitor.VisitorContext context = relationVisitor.newContext();
+            context.runner = tx;
+            loaded = relationLoader.loadRelations(entities, 0, context);
+        } else {
+            loaded = Uni.createFrom().item(entities);
+        }
+        return loaded.invoke(list -> list.forEach(entityMapper::applyPostLoadConverters)).replaceWith(entities);
+    }
+
+    /**
+     * Runs a relationship query for a batch of source ids and groups the mapped targets by source id, in a
+     * transaction of its own. Used by generated relation loaders compiled against an older version.
+     */
+    public Uni<Map<Object, List<T>>> queryRelated(String cypher, List<Object> sourceIds) {
+        return queryRelated(cypher, sourceIds, null);
+    }
+
+    /**
+     * Runs a relationship query for a batch of source ids and groups the mapped targets by source id. Used by
+     * the generated relation loaders.
+     *
+     * @param cypher the query; takes {@code $ids} and returns {@code __src} (source id) and {@code node}
+     * @param sourceIds the ids of the source entities
+     * @param context the traversal context; its transaction is used if it has one
+     * @return the related entities per source id key (see {@link RelationBatch#key(Object)})
+     */
+    public Uni<Map<Object, List<T>>> queryRelated(String cypher, List<Object> sourceIds,
+            ReactiveRelationVisitor.VisitorContext context) {
+        ReactiveQueryRunner runner = context != null ? context.runner : null;
+        if (runner == null) {
+            return inRead(null, tx -> queryRelatedIn(tx, cypher, sourceIds));
+        }
+        return queryRelatedIn(runner, cypher, sourceIds);
+    }
+
+    private Uni<Map<Object, List<T>>> queryRelatedIn(ReactiveQueryRunner tx, String cypher, List<Object> sourceIds) {
+        Map<Object, List<T>> related = new HashMap<>();
+        return Multi.createFrom().iterable(RelationBatch.chunks(sourceIds))
+                .onItem().transformToUniAndConcatenate(chunk -> records(tx, cypher, Map.of("ids", chunk)))
+                .invoke(rows -> rows.forEach(rec -> related
+                        .computeIfAbsent(RelationBatch.key(rec.get("__src").asObject()), k -> new ArrayList<>())
+                        .add(entityMapper.map(rec, "node"))))
+                .collect().last()
+                .replaceWith(related);
+    }
+
+    // ----------------------------------------------------------
+    // Execution
+    // ----------------------------------------------------------
+
+    /**
+     * Runs the query in one transaction, maps the returned nodes and loads their relationships in the same
+     * transaction.
+     */
+    private Uni<List<T>> readList(ReactiveTxContext ctx, java.util.function.Supplier<String> cypher,
+            java.util.function.Supplier<Map<String, Object>> parameters, boolean readOnly) {
+        return Uni.createFrom().deferred(() -> {
+            String query = cypher.get();
+            Map<String, Object> params = parameters.get();
+            Function<ReactiveQueryRunner, Uni<List<T>>> work = tx -> records(tx, query, params)
+                    .map(this::mapAll)
+                    .chain(entities -> loadRelations(tx, entities));
+            return readOnly ? inRead(ctx, work) : inWrite(ctx, work);
+        });
+    }
+
+    private <R> Uni<R> inRead(ReactiveTxContext ctx, Function<ReactiveQueryRunner, Uni<R>> work) {
+        return inTransaction(ctx, work, true);
+    }
+
+    private <R> Uni<R> inWrite(ReactiveTxContext ctx, Function<ReactiveQueryRunner, Uni<R>> work) {
+        return inTransaction(ctx, work, false);
+    }
+
+    /**
+     * Runs the work in the context's transaction or, without one, in a managed transaction of its own
+     * session. The work may run more than once (retries), so it must only depend on its transaction.
+     * Exceptions are translated outside the callback, otherwise the driver could no longer recognise
+     * retryable errors.
+     */
+    private <R> Uni<R> inTransaction(ReactiveTxContext ctx, Function<ReactiveQueryRunner, Uni<R>> work,
+            boolean readOnly) {
+        Uni<R> result;
+        if (ctx != null) {
+            result = Uni.createFrom().deferred(() -> work.apply(ctx.getTx()));
+        } else {
+            result = Multi.createFrom().resource(
+                    () -> driver.session(ReactiveSession.class,
+                            readOnly ? Neo4jSessions.read(driver) : Neo4jSessions.write(driver)),
+                    session -> readOnly
+                            ? session.executeRead(tx -> work.apply(tx).toMulti())
+                            : session.executeWrite(tx -> work.apply(tx).toMulti()))
+                    .withFinalizer((Function<ReactiveSession, Uni<Void>>) ReactiveRepository::closeSession)
+                    // collect, never cancel: cancelling a managed transaction rolls it back
+                    .collect().asList()
+                    .map(items -> items.isEmpty() ? null : items.getFirst());
+        }
+        return result.onFailure().transform(t -> Neo4jExceptionTranslator.translate(t, readOnly ? "read" : "write"));
+    }
+
+    private static Uni<Void> closeSession(ReactiveSession session) {
+        return Uni.createFrom().publisher(session.close())
+                .replaceWithVoid()
+                .onFailure().invoke(t -> LOG.debug("Failed to close Neo4j session", t))
+                .onFailure().recoverWithNull();
+    }
+
+    private static Uni<List<Record>> records(ReactiveQueryRunner tx, String cypher, Map<String, Object> params) {
+        return Multi.createFrom().publisher(tx.run(cypher, params))
+                .onItem().transformToMultiAndConcatenate(ReactiveResult::records)
+                .collect().asList();
+    }
+
+    private static Uni<Void> consume(ReactiveQueryRunner tx, String cypher, Map<String, Object> params) {
+        return Multi.createFrom().publisher(tx.run(cypher, params))
+                .onItem().transformToUniAndConcatenate(result -> Uni.createFrom().publisher(result.consume()))
+                .collect().last()
+                .replaceWithVoid();
+    }
+
+    private List<T> mapAll(List<Record> records) {
+        List<T> entities = new ArrayList<>(records.size());
+        for (Record rec : records) {
+            entities.add(entityMapper.map(rec, resolveAlias(rec)));
+        }
+        return entities;
+    }
+
+    private static <R> List<R> mapRows(List<Record> rows, Function<Record, R> mapper) {
+        List<R> result = new ArrayList<>(rows.size());
+        for (Record rec : rows) {
+            result.add(mapper.apply(rec));
+        }
+        return result;
+    }
+
+    private static <E> Multi<E> toMulti(Uni<List<E>> list) {
+        return list.onItem().transformToMulti(items -> Multi.createFrom().iterable(items));
+    }
+
+    /** The ORDER BY clause on {@code n}; only mapped properties are accepted. */
+    private String sortClause(Sortable sortable) {
+        PagedCypher.requireMapped(null, sortable, entityMapper.getPropertyNames());
+        return sortable != null ? sortable.toCypher("n") : "";
+    }
+
+    private static Map<String, Object> pageParameters(Map<String, Object> parameters, Pageable pageable) {
+        return PagedCypher.pageParameters(parameters, pageable);
     }
 
     // ----------------------------------------------------------

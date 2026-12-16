@@ -1,16 +1,20 @@
 package de.prgrm.quarkus.neo4j.ogm.processor;
 
-import java.util.HashSet;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Set;
 
 import javax.annotation.processing.*;
 import javax.lang.model.SourceVersion;
 import javax.lang.model.element.Element;
-import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.TypeElement;
+import javax.tools.Diagnostic;
 
 import com.google.auto.service.AutoService;
 
+import de.prgrm.quarkus.neo4j.ogm.processor.util.MapperUtil;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.GenerateRepository;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.NodeEntity;
 
@@ -18,12 +22,12 @@ import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.NodeEntity;
 @SupportedAnnotationTypes("de.prgrm.quarkus.neo4j.ogm.runtime.mapping.NodeEntity")
 public class EntityMapperProcessor extends AbstractProcessor {
 
-    private MapperGenerator mapperGenerator;
     private final RepositoryGenerator repositoryGenerator = new RepositoryGenerator();
     private final ReactiveRepositoryGenerator reactiveRepositoryGenerator = new ReactiveRepositoryGenerator();
     private final RelationLoaderGenerator relationLoaderGenerator = new RelationLoaderGenerator();
 
-    private final Set<String> generatedClasses = new HashSet<>();
+    /** Generated class name (fully qualified) to the entity it was generated for. */
+    private final Map<String, String> generatedClasses = new HashMap<>();
 
     /**
      * Supports whatever source level the compiling JDK supports, so the processor works on Java 21
@@ -40,76 +44,75 @@ public class EntityMapperProcessor extends AbstractProcessor {
             return false;
         }
 
-        for (Element element : roundEnv
-                .getElementsAnnotatedWith(NodeEntity.class)) {
-            if (element.getKind() != ElementKind.CLASS)
-                continue;
-
-            TypeElement entityType = (TypeElement) element;
-            String packageName = processingEnv.getElementUtils().getPackageOf(entityType).getQualifiedName().toString();
-            String entityName = entityType.getSimpleName().toString();
-            String label = entityName;
-
-            NodeEntity nodeEntity = entityType.getAnnotation(NodeEntity.class);
-            if (nodeEntity != null && !nodeEntity.label().isEmpty()) {
-                label = nodeEntity.label();
-            }
-
-            // Mapper
-            String mapperClassName = entityName + "Mapper";
-            String mapperFQN = packageName + "." + mapperClassName;
-
-            mapperGenerator = new MapperGenerator(nodeEntity.fieldMappingStrategy());
-
-            if (generatedClasses.add(mapperFQN)) {
-                mapperGenerator.generateMapper(packageName, entityType, mapperClassName, processingEnv);
-            }
-
-            // Repositories
-            GenerateRepository genRepo = entityType.getAnnotation(GenerateRepository.class);
-            GenerateRepository.RepositoryType repoType = (genRepo == null)
-                    ? GenerateRepository.RepositoryType.BOTH
-                    : genRepo.value();
-
-            if (repoType == GenerateRepository.RepositoryType.BLOCKING || repoType == GenerateRepository.RepositoryType.BOTH) {
-                String repoClassName = entityName + "BaseRepository";
-                String repoFQN = packageName + "." + repoClassName;
-                if (generatedClasses.add(repoFQN)) {
-                    repositoryGenerator.generateRepository(packageName, entityType, repoClassName, mapperClassName, label,
-                            processingEnv);
-                }
-            }
-
-            if (repoType == GenerateRepository.RepositoryType.REACTIVE || repoType == GenerateRepository.RepositoryType.BOTH) {
-                String reactiveClassName = entityName + "BaseReactiveRepository";
-                String reactiveFQN = packageName + "." + reactiveClassName;
-                if (generatedClasses.add(reactiveFQN)) {
-                    reactiveRepositoryGenerator.generateReactiveRepository(packageName, entityType, reactiveClassName,
-                            mapperClassName, label, processingEnv);
-                }
-            }
-
-            // Generate RelationLoader for the entity if it has relationships
-            String loaderClassName = repoType == GenerateRepository.RepositoryType.REACTIVE
-                    ? entityName + "ReactiveRelationLoader"
-                    : entityName + "RelationLoader";
-            String loaderFQN = packageName + "." + loaderClassName;
-            if (generatedClasses.add(loaderFQN)) {
-                if (repoType == GenerateRepository.RepositoryType.BOTH) {
-                    // Generate both imperative and reactive loaders
-                    relationLoaderGenerator.generateRelationLoader(packageName, entityType, entityName + "RelationLoader",
-                            processingEnv,
-                            GenerateRepository.RepositoryType.BLOCKING);
-                    relationLoaderGenerator.generateRelationLoader(packageName, entityType,
-                            entityName + "ReactiveRelationLoader", processingEnv,
-                            GenerateRepository.RepositoryType.REACTIVE);
-                } else {
-                    relationLoaderGenerator.generateRelationLoader(packageName, entityType, loaderClassName, processingEnv,
-                            repoType);
-                }
+        for (Element element : roundEnv.getElementsAnnotatedWith(NodeEntity.class)) {
+            try {
+                processEntity(element);
+            } catch (RuntimeException e) {
+                // Never let the processor crash the compiler: report it on the entity instead.
+                StringWriter trace = new StringWriter();
+                e.printStackTrace(new PrintWriter(trace));
+                processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR,
+                        "Internal error of the Neo4j OGM processor while processing " + element.getSimpleName()
+                                + ": " + e + "\n" + trace,
+                        element);
+            } finally {
+                MapperUtil.enterEntity(processingEnv, null);
             }
         }
 
         return true;
+    }
+
+    private void processEntity(Element element) {
+        EntityValidator validator = new EntityValidator(processingEnv);
+        if (!validator.validateType(element)) {
+            return;
+        }
+
+        TypeElement entityType = (TypeElement) element;
+        MapperUtil.enterEntity(processingEnv, entityType);
+        EntityModel model = EntityModel.of(entityType, processingEnv);
+
+        String packageName = processingEnv.getElementUtils().getPackageOf(entityType).getQualifiedName().toString();
+        String entityName = entityType.getSimpleName().toString();
+        String entityFqn = entityType.getQualifiedName().toString();
+        String label = model.label();
+
+        String mapperClassName = entityName + "Mapper";
+        String mapperFQN = packageName + "." + mapperClassName;
+        String owner = generatedClasses.get(mapperFQN);
+        if (owner != null && !owner.equals(entityFqn)) {
+            processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR,
+                    "The generated classes of " + entityFqn + " (" + mapperFQN + ", ...) clash with those of " + owner
+                            + ": entities in one package need distinct simple names",
+                    entityType);
+            return;
+        }
+
+        if (!validator.validateEntity(model)) {
+            return;
+        }
+        if (owner != null) {
+            return; // already generated in an earlier round
+        }
+        generatedClasses.put(mapperFQN, entityFqn);
+
+        new MapperGenerator(model.strategy()).generateMapper(packageName, entityType, mapperClassName, processingEnv);
+
+        GenerateRepository.RepositoryType repoType = model.repositoryType();
+        if (repoType == GenerateRepository.RepositoryType.BLOCKING || repoType == GenerateRepository.RepositoryType.BOTH) {
+            repositoryGenerator.generateRepository(packageName, entityType, entityName + "BaseRepository",
+                    mapperClassName, label, processingEnv);
+        }
+        if (repoType == GenerateRepository.RepositoryType.REACTIVE || repoType == GenerateRepository.RepositoryType.BOTH) {
+            reactiveRepositoryGenerator.generateReactiveRepository(packageName, entityType,
+                    entityName + "BaseReactiveRepository", mapperClassName, label, processingEnv);
+        }
+
+        String loaderClassName = repoType == GenerateRepository.RepositoryType.REACTIVE
+                ? entityName + "ReactiveRelationLoader"
+                : entityName + "RelationLoader";
+        relationLoaderGenerator.generateRelationLoader(packageName, entityType, loaderClassName, processingEnv,
+                repoType);
     }
 }

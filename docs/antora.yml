@@ -1,5 +1,5 @@
 name: quarkus-neo4j-ogm
-title: Neo4j Ogm
+title: Neo4j OGM
 version: dev
 nav:
   - modules/ROOT/nav.adoc

@@ -31,7 +31,7 @@ public class ReactiveRelationLoaderGenerator extends AbstractRelationLoaderGener
             String loaderClassName,
             ProcessingEnvironment processingEnv) {
 
-        ClassName entity = ClassName.bestGuess(entityType.getQualifiedName().toString());
+        ClassName entity = ClassName.get(entityType);
 
         TypeSpec.Builder classBuilder = buildClassBase(loaderClassName, entity);
         classBuilder.addMethod(buildLoader(entity, relationFields(entityType, processingEnv)));
@@ -110,7 +110,7 @@ public class ReactiveRelationLoaderGenerator extends AbstractRelationLoaderGener
                     .addCode("chain = chain.chain(() -> {\n$>")
                     .addStatement("var repository = reactiveRegistry.getReactiveRepository($T.class)",
                             field.relatedType())
-                    .addCode("return repository.queryRelated($S, ids).chain(related -> {\n$>", field.query())
+                    .addCode("return repository.queryRelated($S, ids, ctx).chain(related -> {\n$>", field.query())
                     .addCode(assignRelated(field))
                     .addStatement("return $T.loadNested(repository, next, currentDepth + 1, ctx)", RELATION_BATCH)
                     .addCode("$<});\n")

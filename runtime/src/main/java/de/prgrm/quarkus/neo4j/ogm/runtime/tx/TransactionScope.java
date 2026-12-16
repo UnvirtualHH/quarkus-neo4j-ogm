@@ -9,7 +9,7 @@ import jakarta.interceptor.InvocationContext;
  * touches Neo4j opens no session.</li>
  * <li>Nested transactional methods join the outermost one.</li>
  * <li>It is committed when the outermost method returns and rolled back when it throws any exception,
- * checked exceptions included.</li>
+ * checked exceptions and errors included.</li>
  * </ul>
  */
 final class TransactionScope {
@@ -26,11 +26,13 @@ final class TransactionScope {
         Object result;
         try {
             result = ctx.proceed();
-        } catch (Exception e) {
+        } catch (Throwable t) {
+            // Throwable, not Exception: after an Error (StackOverflowError, OutOfMemoryError, ...) the
+            // transaction must not stay bound to the pooled thread, or later requests on it would join it.
             if (outermost) {
                 txManager.rollbackAndClose();
             }
-            throw e;
+            throw t;
         }
         if (outermost) {
             txManager.commitAndClose();

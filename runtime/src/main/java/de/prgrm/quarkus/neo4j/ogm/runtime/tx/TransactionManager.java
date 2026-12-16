@@ -37,7 +37,7 @@ public class TransactionManager {
             tx = session.beginTransaction();
             CURRENT_SESSION.set(session);
             CURRENT_TX.set(tx);
-            log("BEGIN (" + mode + ")");
+            log("BEGIN", mode);
         }
         return tx;
     }
@@ -79,7 +79,7 @@ public class TransactionManager {
                 log("COMMIT");
             }
         } catch (Exception e) {
-            log("COMMIT FAILED → rolling back: " + e.getMessage());
+            log("COMMIT FAILED → rolling back", e);
             safeRollback(tx);
             throw e;
         } finally {
@@ -104,7 +104,7 @@ public class TransactionManager {
                 tx.rollback();
                 log("ROLLBACK");
             } catch (Exception e) {
-                log("ROLLBACK FAILED: " + e.getMessage());
+                log("ROLLBACK FAILED", e);
             }
         }
     }
@@ -124,7 +124,7 @@ public class TransactionManager {
                     tx.close();
                 }
             } catch (Exception e) {
-                log("TX CLOSE FAILED: " + e.getMessage());
+                log("TX CLOSE FAILED", e);
             }
 
             try {
@@ -133,7 +133,7 @@ public class TransactionManager {
                     log("SESSION CLOSED");
                 }
             } catch (Exception e) {
-                log("SESSION CLOSE FAILED: " + e.getMessage());
+                log("SESSION CLOSE FAILED", e);
             }
         } catch (Exception e) {
             // Ensure ThreadLocal is cleaned even if remove() fails
@@ -148,6 +148,21 @@ public class TransactionManager {
     }
 
     private void log(String msg) {
-        LOG.debugf("[TX] %s (Thread: %s)", msg, Thread.currentThread().getName());
+        if (LOG.isDebugEnabled()) {
+            LOG.debugf("[TX] %s (Thread: %s)", msg, Thread.currentThread().getName());
+        }
+    }
+
+    private void log(String msg, Object detail) {
+        if (LOG.isDebugEnabled()) {
+            LOG.debugf("[TX] %s %s (Thread: %s)", msg, detail, Thread.currentThread().getName());
+        }
+    }
+
+    /** The failure only as its type: driver messages may contain query data. */
+    private void log(String msg, Throwable failure) {
+        if (LOG.isDebugEnabled()) {
+            LOG.debugf("[TX] %s: %s (Thread: %s)", msg, failure.getClass().getName(), Thread.currentThread().getName());
+        }
     }
 }

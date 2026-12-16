@@ -1,6 +1,8 @@
 package de.prgrm.quarkus.neo4j.ogm.processor.types;
 
-import static de.prgrm.quarkus.neo4j.ogm.processor.util.MapperUtil.*;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 
 import javax.lang.model.element.VariableElement;
 import javax.lang.model.util.Elements;
@@ -11,6 +13,10 @@ import com.palantir.javapoet.CodeBlock;
 import de.prgrm.quarkus.neo4j.ogm.processor.TypeHandler;
 import de.prgrm.quarkus.neo4j.ogm.processor.util.MapperUtil;
 
+/**
+ * {@code Instant}, stored as a UTC {@code DateTime}. ISO-8601 strings (written by older versions) are
+ * read as well.
+ */
 public class InstantTypeHandler implements TypeHandler {
 
     @Override
@@ -25,40 +31,22 @@ public class InstantTypeHandler implements TypeHandler {
 
     @Override
     public CodeBlock generateSetterCode(VariableElement field, String targetVar, String valueSource) {
-        String property = getPropertyName(field);
-        String setter = resolveSetterName(field);
-
-        return CodeBlock.of(
-                """
-                        var val = $L.get($S);
-                        try {
-                          if ("STRING".equals(val.type().name())) {
-                            $L.$L(java.time.Instant.parse(val.asString()));
-                          } else {
-                            $L.$L(val.asZonedDateTime().toInstant());
-                          }
-                        } catch (Exception ex) {
-                          throw new RuntimeException("Failed to parse Instant for property '" + $S + "': " + val + " (" + val.type().name() + ")", ex);
-                        }
-                        """,
-                valueSource, property,
-                targetVar, setter,
-                targetVar, setter,
-                property);
+        String local = "_" + field.getSimpleName();
+        return CodeBlock.builder()
+                .addStatement("var $L = $L", local, HandlerSupport.value(field, valueSource))
+                .beginControlFlow("if ($S.equals($L.type().name()))", "STRING", local)
+                .add(HandlerSupport.set(field, targetVar, CodeBlock.of("$T.parse($L.asString())", Instant.class, local)))
+                .nextControlFlow("else")
+                .add(HandlerSupport.set(field, targetVar, CodeBlock.of("$L.asZonedDateTime().toInstant()", local)))
+                .endControlFlow()
+                .build();
     }
 
     @Override
     public CodeBlock generateToDbCode(VariableElement field, String entityVar, String mapVar) {
-        return CodeBlock.of(
-                "if ($L.$L() != null) { " +
-                        "  $L.put($S, java.time.ZonedDateTime.ofInstant($L.$L(), java.time.ZoneOffset.UTC)); " +
-                        "} else { " +
-                        "  $L.put($S, null); " +
-                        "}\n",
-                entityVar, resolveGetterName(field),
-                mapVar, getPropertyName(field),
-                entityVar, resolveGetterName(field),
-                mapVar, getPropertyName(field));
+        return HandlerSupport.put(field, entityVar, mapVar, HandlerSupport.nullSafe(field, entityVar,
+                CodeBlock.of("$T.ofInstant($L, $T.UTC)", ZonedDateTime.class, HandlerSupport.get(field, entityVar),
+                        ZoneOffset.class)));
     }
 
     @Override

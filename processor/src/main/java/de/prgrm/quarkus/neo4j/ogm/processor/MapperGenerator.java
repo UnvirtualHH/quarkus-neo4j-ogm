@@ -8,7 +8,6 @@ import java.util.Set;
 
 import javax.annotation.processing.ProcessingEnvironment;
 import javax.lang.model.element.*;
-import javax.lang.model.util.ElementFilter;
 import javax.tools.Diagnostic;
 
 import jakarta.enterprise.context.ApplicationScoped;
@@ -16,6 +15,7 @@ import jakarta.enterprise.context.ApplicationScoped;
 import com.palantir.javapoet.*;
 
 import de.prgrm.quarkus.neo4j.ogm.processor.util.MapperUtil;
+import de.prgrm.quarkus.neo4j.ogm.processor.util.RelationshipField;
 import de.prgrm.quarkus.neo4j.ogm.runtime.config.FieldMappingStrategy;
 import de.prgrm.quarkus.neo4j.ogm.runtime.enums.Convert;
 import de.prgrm.quarkus.neo4j.ogm.runtime.enums.Direction;
@@ -25,6 +25,7 @@ import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.*;
 public class MapperGenerator {
 
     private final FieldMappingStrategy strategy;
+    private EntityModel model;
 
     public MapperGenerator(FieldMappingStrategy strategy) {
         this.strategy = strategy;
@@ -41,6 +42,7 @@ public class MapperGenerator {
             ProcessingEnvironment processingEnv) {
 
         TypeHandlerRegistry.init(processingEnv);
+        this.model = EntityModel.of(entityType, processingEnv);
 
         boolean hasContextAwareConverters = hasContextAwareConverters(entityType, processingEnv);
 
@@ -53,8 +55,9 @@ public class MapperGenerator {
                 .addAnnotation(Override.class)
                 .addModifiers(Modifier.PUBLIC)
                 .returns(String.class)
-                .addStatement("return $S", resolveTargetLabel(entityType.getQualifiedName().toString(), processingEnv))
+                .addStatement("return $S", model.label())
                 .build();
+        MethodSpec getPropertyNamesMethod = generateGetPropertyNamesMethod();
         MethodSpec setRelationMethod = generateSetRelationMethod(entityType);
         MethodSpec registerSelfMethod = generateRegisterSelfMethod(entityType);
         MethodSpec applyPostLoadConvertersMethod = generateApplyPostLoadConvertersMethod(entityType, processingEnv);
@@ -73,21 +76,18 @@ public class MapperGenerator {
                         .addAnnotation(ClassName.get("jakarta.inject", "Inject"))
                         .build());
 
-        // Only add _rawValues field if entity has context-aware converters
-        // Use IdentityHashMap to store raw values per entity instance (not shared across entities)
+        // Only add the raw value store if the entity has context-aware converters. The mapper is an
+        // @ApplicationScoped singleton shared by all threads: the store keys entities by identity, holds them
+        // weakly (an entity that is never post-processed does not leak) and takes no global lock.
         if (hasContextAwareConverters) {
             mapperBuilder.addField(FieldSpec.builder(
-                    ParameterizedTypeName.get(ClassName.get(Map.class),
-                            TypeName.get(entityType.asType()),
-                            ParameterizedTypeName.get(ClassName.get(Map.class), ClassName.get(String.class),
-                                    ClassName.get(Object.class))),
+                    ParameterizedTypeName.get(
+                            ClassName.get("de.prgrm.quarkus.neo4j.ogm.runtime.mapping", "RawValueStore"),
+                            TypeName.get(entityType.asType())),
                     "_rawValuesByEntity",
                     Modifier.PRIVATE, Modifier.FINAL)
-                    // The mapper is an @ApplicationScoped singleton shared across request threads,
-                    // so the staging map must be synchronized. Entries are removed again in
-                    // applyPostLoadConverters() to avoid retaining entity references (memory leak).
-                    .initializer("$T.synchronizedMap(new $T<>())",
-                            java.util.Collections.class, java.util.IdentityHashMap.class)
+                    .initializer("new $T<>()",
+                            ClassName.get("de.prgrm.quarkus.neo4j.ogm.runtime.mapping", "RawValueStore"))
                     .build());
         }
 
@@ -97,6 +97,7 @@ public class MapperGenerator {
                 .addMethod(getNodeIdMethod)
                 .addMethod(getNodeIdPropertyNameMethod)
                 .addMethod(getNodeLabelMethod)
+                .addMethod(getPropertyNamesMethod)
                 .addMethod(setRelationMethod)
                 .addMethod(registerSelfMethod);
 
@@ -137,14 +138,14 @@ public class MapperGenerator {
                 TypeName.get(entityType.asType()),
                 TypeName.get(entityType.asType()));
 
-        for (VariableElement field : ElementFilter.fieldsIn(entityType.getEnclosedElements())) {
+        for (VariableElement field : model.fields()) {
             if (!shouldIncludeField(field, env))
                 continue;
 
             Optional<TypeHandler> handler = TypeHandlerRegistry.findHandler(field, env.getTypeUtils(), env.getElementUtils());
 
             if (handler.isPresent()) {
-                String name = field.getSimpleName().toString();
+                String name = MapperUtil.getPropertyName(field);
                 b.beginControlFlow(
                         "if (nodeValue.get($S) != null && !nodeValue.get($S).isNull())",
                         name, name);
@@ -174,34 +175,30 @@ public class MapperGenerator {
                 TypeName.get(entityType.asType()));
 
         // Map DESIGN_ONLY relationships from additional record columns
-        for (VariableElement field : ElementFilter.fieldsIn(entityType.getEnclosedElements())) {
-            Relationship rel = field.getAnnotation(Relationship.class);
-            if (rel == null || rel.mode() != RelationshipMode.DESIGN_ONLY)
+        for (RelationshipField rel : model.relationships()) {
+            if (rel.mode() != RelationshipMode.DESIGN_ONLY)
                 continue;
 
-            String fieldName = field.getSimpleName().toString();
+            VariableElement field = rel.field();
+            String fieldName = rel.name();
             String setter = MapperUtil.resolveSetterName(field);
-            String targetType = MapperUtil.getFieldType(field);
-            boolean isCollection = MapperUtil.stripAnnotations(field.asType().toString()).startsWith("java.util.List");
-            ClassName targetClass = ClassName.bestGuess(targetType);
+            ClassName targetClass = rel.targetClass();
 
             b.beginControlFlow("if (!record.get($S).isNull())", fieldName);
+            b.addStatement("$T<$T> _relMapper = registry.get($T.class)",
+                    EntityMapper.class, targetClass, targetClass);
 
-            if (isCollection) {
-                b.addStatement("$T<$T> _relMapper = registry.get($T.class)",
-                        EntityMapper.class, targetClass, targetClass);
-                b.addStatement("$T<$T> _relList = new $T<>()",
-                        List.class, targetClass, java.util.ArrayList.class);
+            if (rel.isCollection()) {
+                b.addStatement("$T<$T> _relItems = new $T<>()",
+                        rel.kind().implementation(), targetClass, rel.kind().implementation());
                 b.beginControlFlow("for ($T _item : record.get($S).values())",
                         ClassName.get("org.neo4j.driver", "Value"), fieldName);
                 b.beginControlFlow("if (!_item.isNull())");
-                b.addStatement("_relList.add(_relMapper.mapFromValue(_item))");
+                b.addStatement("_relItems.add(_relMapper.mapFromValue(_item))");
                 b.endControlFlow();
                 b.endControlFlow();
-                b.addStatement("instance.$L(_relList)", setter);
+                b.addStatement("instance.$L(_relItems)", setter);
             } else {
-                b.addStatement("$T<$T> _relMapper = registry.get($T.class)",
-                        EntityMapper.class, targetClass, targetClass);
                 b.addStatement("instance.$L(_relMapper.mapFromValue(record.get($S)))", setter, fieldName);
             }
 
@@ -233,7 +230,7 @@ public class MapperGenerator {
                         List.class, RelationshipData.class, java.util.ArrayList.class);
 
         // Properties
-        for (VariableElement field : ElementFilter.fieldsIn(entityType.getEnclosedElements())) {
+        for (VariableElement field : model.fields()) {
             if (!shouldIncludeField(field, env))
                 continue;
 
@@ -248,9 +245,7 @@ public class MapperGenerator {
                 .endControlFlow();
 
         // Relationships
-        boolean hasPersistableRelationships = ElementFilter.fieldsIn(entityType.getEnclosedElements()).stream()
-                .map(f -> f.getAnnotation(Relationship.class))
-                .anyMatch(r -> r != null && shouldPersistRelationship(r));
+        boolean hasPersistableRelationships = model.relationships().stream().anyMatch(RelationshipField::isPersisted);
 
         if (hasPersistableRelationships) {
             // Keys ("TYPE_DIRECTION") of relationship fields that are non-null on this instance.
@@ -260,30 +255,29 @@ public class MapperGenerator {
             b.addStatement("$T<String> _persistableKeys = new $T<>()", Set.class, java.util.HashSet.class);
         }
 
-        for (VariableElement field : ElementFilter.fieldsIn(entityType.getEnclosedElements())) {
-            Relationship rel = field.getAnnotation(Relationship.class);
-            if (rel == null || !shouldPersistRelationship(rel))
+        for (RelationshipField rel : model.relationships()) {
+            if (!rel.isPersisted())
                 continue;
 
-            String getter = MapperUtil.resolveGetterName(field);
-            String targetType = MapperUtil.getFieldType(field);
-            boolean isCollection = MapperUtil.stripAnnotations(field.asType().toString()).startsWith("java.util.List");
+            String getter = MapperUtil.resolveGetterName(rel.field());
             // Key includes the target label so that multiple relationships sharing the same type but
             // pointing to different node types (issue #60) are cleared independently. The '|'
             // delimiter is safe because Cypher identifiers only contain [A-Za-z0-9_].
-            String relKey = rel.type() + "|" + rel.direction().name() + "|" + resolveTargetLabel(targetType, env);
+            String relKey = rel.type() + "|" + rel.relationship().direction().name() + "|" + rel.targetLabel();
 
-            if (isCollection) {
+            if (rel.isCollection()) {
                 b.beginControlFlow("if (entity.$L() != null)", getter)
                         .addStatement("_persistableKeys.add($S)", relKey)
                         .beginControlFlow("for (var related : entity.$L())", getter)
-                        .addCode(buildRelationshipAddCode(rel, targetType, "related"))
+                        .beginControlFlow("if (related != null)")
+                        .addCode(buildRelationshipAddCode(rel, "related"))
+                        .endControlFlow()
                         .endControlFlow()
                         .endControlFlow();
             } else {
                 b.beginControlFlow("if (entity.$L() != null)", getter)
                         .addStatement("_persistableKeys.add($S)", relKey)
-                        .addCode(buildRelationshipAddCode(rel, targetType, "entity." + getter + "()"))
+                        .addCode(buildRelationshipAddCode(rel, "entity." + getter + "()"))
                         .endControlFlow();
             }
         }
@@ -302,28 +296,12 @@ public class MapperGenerator {
         return b.build();
     }
 
-    /**
-     * Resolves the Neo4j label of a relationship target type: the {@code @NodeEntity(label = ...)}
-     * value if present, otherwise the simple class name – mirroring {@code EntityMapperProcessor}.
-     */
-    private String resolveTargetLabel(String targetType, ProcessingEnvironment env) {
-        TypeElement te = env.getElementUtils().getTypeElement(targetType);
-        if (te != null) {
-            NodeEntity nodeEntity = te.getAnnotation(NodeEntity.class);
-            if (nodeEntity != null && !nodeEntity.label().isEmpty()) {
-                return nodeEntity.label();
-            }
-            return te.getSimpleName().toString();
-        }
-        int lastDot = targetType.lastIndexOf('.');
-        return (lastDot >= 0) ? targetType.substring(lastDot + 1) : targetType;
-    }
-
     private CodeBlock buildRelationshipAddCode(
-            Relationship rel,
-            String targetType,
+            RelationshipField relField,
             String accessExpr) {
 
+        Relationship rel = relField.relationship();
+        ClassName targetClass = relField.targetClass();
         CodeBlock.Builder cb = CodeBlock.builder();
 
         cb.addStatement(
@@ -341,14 +319,14 @@ public class MapperGenerator {
 
         cb.addStatement(
                 "relatedWithRels = registry.get($T.class).toDb($L)",
-                ClassName.bestGuess(targetType),
+                targetClass,
                 accessExpr);
 
         cb.endControlFlow();
 
         cb.addStatement(
                 "Object targetId = registry.get($T.class).getNodeId($L)",
-                ClassName.bestGuess(targetType),
+                targetClass,
                 accessExpr);
 
         cb.addStatement(
@@ -368,42 +346,44 @@ public class MapperGenerator {
     // ======================================================================
 
     private MethodSpec generateGetNodeIdMethod(TypeElement entityType) {
-        for (VariableElement field : ElementFilter.fieldsIn(entityType.getEnclosedElements())) {
-            if (field.getAnnotation(NodeId.class) == null)
-                continue;
+        VariableElement field = model.idField().orElseThrow();
+        String getter = MapperUtil.resolveGetterName(field);
 
-            String getter = MapperUtil.resolveGetterName(field);
-            String type = MapperUtil.stripAnnotations(field.asType().toString());
+        MethodSpec.Builder b = MethodSpec.methodBuilder("getNodeId")
+                .addAnnotation(Override.class)
+                .addModifiers(Modifier.PUBLIC)
+                .returns(Object.class)
+                .addParameter(TypeName.get(entityType.asType()), "entity");
 
-            MethodSpec.Builder b = MethodSpec.methodBuilder("getNodeId")
-                    .addAnnotation(Override.class)
-                    .addModifiers(Modifier.PUBLIC)
-                    .returns(Object.class)
-                    .addParameter(TypeName.get(entityType.asType()), "entity");
-
-            if (type.equals("java.util.UUID")) {
-                b.addStatement("return entity.$L() != null ? entity.$L().toString() : null", getter, getter);
-            } else {
-                b.addStatement("return entity.$L()", getter);
-            }
-            return b.build();
+        if (MapperUtil.isOfType(field, "java.util.UUID", TypeHandlerRegistry.types(), TypeHandlerRegistry.elements())) {
+            b.addStatement("return entity.$L() != null ? entity.$L().toString() : null", getter, getter);
+        } else {
+            b.addStatement("return entity.$L()", getter);
         }
-
-        throw new IllegalStateException("No @NodeId field in " + entityType.getSimpleName());
+        return b.build();
     }
 
     private MethodSpec generateGetNodeIdPropertyName(TypeElement entityType) {
-        for (VariableElement field : ElementFilter.fieldsIn(entityType.getEnclosedElements())) {
-            if (field.getAnnotation(NodeId.class) != null) {
-                return MethodSpec.methodBuilder("getNodeIdPropertyName")
-                        .addAnnotation(Override.class)
-                        .addModifiers(Modifier.PUBLIC)
-                        .returns(String.class)
-                        .addStatement("return $S", field.getSimpleName().toString())
-                        .build();
-            }
-        }
-        throw new IllegalStateException("No @NodeId field in " + entityType.getSimpleName());
+        return MethodSpec.methodBuilder("getNodeIdPropertyName")
+                .addAnnotation(Override.class)
+                .addModifiers(Modifier.PUBLIC)
+                .returns(String.class)
+                .addStatement("return $S", MapperUtil.getPropertyName(model.idField().orElseThrow()))
+                .build();
+    }
+
+    /**
+     * The names of the stored properties (id included), e.g. to allow-list sort and filter properties.
+     */
+    private MethodSpec generateGetPropertyNamesMethod() {
+        List<String> names = model.properties().stream().map(MapperUtil::getPropertyName).distinct().toList();
+        CodeBlock args = names.stream().map(n -> CodeBlock.of("$S", n)).collect(CodeBlock.joining(", "));
+        return MethodSpec.methodBuilder("getPropertyNames")
+                .addAnnotation(Override.class)
+                .addModifiers(Modifier.PUBLIC)
+                .returns(ParameterizedTypeName.get(Set.class, String.class))
+                .addStatement("return $T.of($L)", Set.class, args)
+                .build();
     }
 
     // ======================================================================
@@ -411,10 +391,7 @@ public class MapperGenerator {
     // ======================================================================
 
     private MethodSpec generateSetRelationMethod(TypeElement entityType) {
-        List<VariableElement> relFields = ElementFilter.fieldsIn(entityType.getEnclosedElements())
-                .stream()
-                .filter(f -> f.getAnnotation(Relationship.class) != null)
-                .toList();
+        List<RelationshipField> relFields = model.relationships();
 
         MethodSpec.Builder b = MethodSpec.methodBuilder("setRelation")
                 .addAnnotation(Override.class)
@@ -431,25 +408,27 @@ public class MapperGenerator {
         // Group by relationship type: multiple fields may share the same type but point to
         // different target node types (issue #60). Within such a group we dispatch on the runtime
         // type of relatedEntity via instanceof (no reflection).
-        Map<String, List<VariableElement>> byType = new java.util.LinkedHashMap<>();
-        for (VariableElement field : relFields) {
-            byType.computeIfAbsent(field.getAnnotation(Relationship.class).type(), k -> new java.util.ArrayList<>())
-                    .add(field);
+        Map<String, List<RelationshipField>> byType = new java.util.LinkedHashMap<>();
+        for (RelationshipField field : relFields) {
+            byType.computeIfAbsent(field.type(), k -> new java.util.ArrayList<>()).add(field);
         }
 
         b.beginControlFlow("switch (relationType)");
-        for (Map.Entry<String, List<VariableElement>> entry : byType.entrySet()) {
-            List<VariableElement> fields = entry.getValue();
+        for (Map.Entry<String, List<RelationshipField>> entry : byType.entrySet()) {
+            List<RelationshipField> fields = entry.getValue();
             b.beginControlFlow("case $S ->", entry.getKey());
 
             if (fields.size() == 1) {
-                VariableElement field = fields.get(0);
-                ClassName targetClass = ClassName.bestGuess(MapperUtil.getFieldType(field));
-                emitRelationAssignment(b, field, CodeBlock.of("($T) relatedEntity", targetClass));
+                RelationshipField field = fields.get(0);
+                emitRelationAssignment(b, field, CodeBlock.of("($T) relatedEntity", field.targetClass()));
             } else {
                 boolean firstBranch = true;
-                for (VariableElement field : fields) {
-                    ClassName targetClass = ClassName.bestGuess(MapperUtil.getFieldType(field));
+                java.util.Set<ClassName> seen = new java.util.HashSet<>();
+                for (RelationshipField field : fields) {
+                    ClassName targetClass = field.targetClass();
+                    if (!seen.add(targetClass)) {
+                        continue; // same type and target class: the first field wins
+                    }
                     if (firstBranch) {
                         b.beginControlFlow("if (relatedEntity instanceof $T related)", targetClass);
                         firstBranch = false;
@@ -474,14 +453,20 @@ public class MapperGenerator {
      * Emits the assignment of a related entity to its field, handling both collection and
      * single-valued relationships. {@code relatedExpr} already evaluates to the correct target type.
      */
-    private void emitRelationAssignment(MethodSpec.Builder b, VariableElement field, CodeBlock relatedExpr) {
-        String setter = MapperUtil.resolveSetterName(field);
-        String getter = MapperUtil.resolveGetterName(field);
-        boolean isCollection = MapperUtil.stripAnnotations(field.asType().toString()).startsWith("java.util.List");
+    private void emitRelationAssignment(MethodSpec.Builder b, RelationshipField rel, CodeBlock relatedExpr) {
+        String setter = MapperUtil.resolveSetterName(rel.field());
+        String getter = MapperUtil.resolveGetterName(rel.field());
 
-        if (isCollection) {
+        if (rel.isCollection() && rel.wildcard()) {
+            // A collection of "? extends X" accepts no add(): copy it into a new collection.
+            b.addStatement("$T<$T> _items = entity.$L() == null ? new $T<>() : new $T<>(entity.$L())",
+                    rel.kind().implementation(), rel.targetClass(), getter,
+                    rel.kind().implementation(), rel.kind().implementation(), getter)
+                    .addStatement("_items.add($L)", relatedExpr)
+                    .addStatement("entity.$L(_items)", setter);
+        } else if (rel.isCollection()) {
             b.beginControlFlow("if (entity.$L() == null)", getter)
-                    .addStatement("entity.$L(new $T<>())", setter, java.util.ArrayList.class)
+                    .addStatement("entity.$L(new $T<>())", setter, rel.kind().implementation())
                     .endControlFlow()
                     .addStatement("entity.$L().add($L)", getter, relatedExpr);
         } else {
@@ -508,7 +493,7 @@ public class MapperGenerator {
 
         boolean hasPostLoadConverters = false;
 
-        for (VariableElement field : ElementFilter.fieldsIn(entityType.getEnclosedElements())) {
+        for (VariableElement field : model.fields()) {
             if (!shouldIncludeField(field, env))
                 continue;
 
@@ -538,8 +523,8 @@ public class MapperGenerator {
     // ======================================================================
 
     private boolean hasContextAwareConverters(TypeElement entityType, ProcessingEnvironment processingEnv) {
-        for (VariableElement field : ElementFilter.fieldsIn(entityType.getEnclosedElements())) {
-            if (field.getAnnotation(Convert.class) != null) {
+        for (VariableElement field : model.fields()) {
+            if (field.getAnnotation(Convert.class) != null && shouldIncludeField(field, processingEnv)) {
                 Optional<TypeHandler> handler = TypeHandlerRegistry.findHandler(field,
                         processingEnv.getTypeUtils(), processingEnv.getElementUtils());
                 if (handler.isPresent()
@@ -555,19 +540,13 @@ public class MapperGenerator {
         return false;
     }
 
-    private boolean shouldPersistRelationship(Relationship rel) {
-        return rel.mode() == RelationshipMode.PERSIST_ONLY
-                || rel.mode() == RelationshipMode.FETCH_AND_PERSIST;
-    }
-
+    /**
+     * True for fields stored as node properties: see {@link EntityModel#isPropertyCandidate}; relationship,
+     * {@code @Transient}, {@code transient} and static fields are never included, and the type must have a
+     * handler.
+     */
     private boolean shouldIncludeField(VariableElement field, ProcessingEnvironment env) {
-        if (strategy == FieldMappingStrategy.EXPLICIT) {
-            return field.getAnnotation(Property.class) != null
-                    || field.getAnnotation(NodeId.class) != null
-                    || field.getAnnotation(Convert.class) != null
-                    || field.getAnnotation(Enumerated.class) != null;
-        }
-        return field.getAnnotation(Transient.class) == null
+        return model.isPropertyCandidate(field)
                 && TypeHandlerRegistry.findHandler(
                         field,
                         env.getTypeUtils(),

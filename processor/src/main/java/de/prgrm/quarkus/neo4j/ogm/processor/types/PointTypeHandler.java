@@ -1,7 +1,5 @@
 package de.prgrm.quarkus.neo4j.ogm.processor.types;
 
-import static de.prgrm.quarkus.neo4j.ogm.processor.util.MapperUtil.*;
-
 import javax.lang.model.element.VariableElement;
 import javax.lang.model.util.Elements;
 import javax.lang.model.util.Types;
@@ -11,6 +9,9 @@ import com.palantir.javapoet.CodeBlock;
 import de.prgrm.quarkus.neo4j.ogm.processor.TypeHandler;
 import de.prgrm.quarkus.neo4j.ogm.processor.util.MapperUtil;
 
+/**
+ * The driver's {@code Point}, stored as it is.
+ */
 public class PointTypeHandler implements TypeHandler {
 
     @Override
@@ -20,21 +21,11 @@ public class PointTypeHandler implements TypeHandler {
 
     @Override
     public CodeBlock generateSetterCode(VariableElement field, String targetVar, String valueSource) {
-        return CodeBlock.of(
-                "$L.$L($L.get($S).asPoint());\n",
-                targetVar,
-                resolveSetterName(field),
-                valueSource,
-                getPropertyName(field));
+        return HandlerSupport.set(field, targetVar, CodeBlock.of("$L.asPoint()", HandlerSupport.value(field, valueSource)));
     }
 
     @Override
     public CodeBlock generateToDbCode(VariableElement field, String entityVar, String mapVar) {
-        return CodeBlock.of(
-                "$L.put($S, $L.$L());\n",
-                mapVar,
-                getPropertyName(field),
-                entityVar,
-                resolveGetterName(field));
+        return HandlerSupport.put(field, entityVar, mapVar, HandlerSupport.get(field, entityVar));
     }
 }

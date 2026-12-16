@@ -19,9 +19,21 @@
         </dependency>
     </dependencies>
 
+    <properties>
+        <maven.deploy.skip>true</maven.deploy.skip>
+    </properties>
+
     <build>
         <sourceDirectory>modules/ROOT/examples</sourceDirectory>
         <plugins>
+            <!-- Test/docs module: never published to Maven Central -->
+            <plugin>
+                <groupId>org.sonatype.central</groupId>
+                <artifactId>central-publishing-maven-plugin</artifactId>
+                <configuration>
+                    <skipPublishing>true</skipPublishing>
+                </configuration>
+            </plugin>
             <plugin>
                 <groupId>io.quarkus</groupId>
                 <artifactId>quarkus-maven-plugin</artifactId>
@@ -53,6 +65,7 @@
             <plugin>
                 <groupId>io.quarkus</groupId>
                 <artifactId>quarkus-config-doc-maven-plugin</artifactId>
+                <version>${quarkus.version}</version>
                 <extensions>true</extensions>
                 <configuration>
                     <targetDirectory>${project.basedir}/modules/ROOT/pages/includes/</targetDirectory>
