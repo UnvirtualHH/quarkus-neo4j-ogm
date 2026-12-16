@@ -17,6 +17,7 @@ import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.GenerateRepository.RepositoryT
                 + "[$s1, $s2, $s3, $s4, $s5, $s6, $s7, $s8, $s9, $s10, $s11] RETURN n", returnType = ReturnType.LIST),
         @Query(name = "renameAll", cypher = "MATCH (n:Gadget) SET n.name = $name", returnType = ReturnType.VOID, transactional = true),
         @Query(name = "findByKind", cypher = "MATCH (n:Gadget) WHERE n.kind = $kind RETURN n", returnType = ReturnType.LIST),
+        @Query(name = "findByCategory", cypher = "MATCH (n:Gadget) WHERE n.category = $category RETURN n", returnType = ReturnType.LIST),
         @Query(name = "findByGrade", cypher = "MATCH (n:Gadget) WHERE n.grade = $grade RETURN n", returnType = ReturnType.LIST),
         @Query(name = "findByKindParam", cypher = "MATCH (n:Gadget) WHERE n.kind = $k RETURN n", returnType = ReturnType.LIST, paramTypes = @Query.Param(name = "k", type = GadgetKind.class))
 })
@@ -36,6 +37,9 @@ public class Gadget {
     /** Stored by ordinal. */
     @Enumerated(EnumType.ORDINAL)
     private GadgetKind grade;
+
+    /** No @Enumerated: stored by name. */
+    private GadgetKind category;
 
     @Relationship(type = "HAS_PART", direction = Direction.OUTGOING)
     private List<Gadget> parts;
@@ -78,5 +82,13 @@ public class Gadget {
 
     public void setGrade(GadgetKind grade) {
         this.grade = grade;
+    }
+
+    public GadgetKind getCategory() {
+        return category;
+    }
+
+    public void setCategory(GadgetKind category) {
+        this.category = category;
     }
 }

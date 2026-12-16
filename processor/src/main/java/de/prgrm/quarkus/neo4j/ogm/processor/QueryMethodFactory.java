@@ -17,7 +17,6 @@ import de.prgrm.quarkus.neo4j.ogm.processor.types.EnumTypeHandler;
 import de.prgrm.quarkus.neo4j.ogm.processor.util.MapperUtil;
 import de.prgrm.quarkus.neo4j.ogm.runtime.enums.EnumType;
 import de.prgrm.quarkus.neo4j.ogm.runtime.enums.ReturnType;
-import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.Enumerated;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.Queries;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.Query;
 
@@ -432,7 +431,7 @@ final class QueryMethodFactory {
                 if (handler.isPresent()) {
                     cb.add(handler.get().generateParameterConversion(p));
                 } else if (isEnum(t.toString(), env)) {
-                    // stored like the field of that name if it is an @Enumerated field of the same type
+                    // stored like the entity field of that name if it has the same type
                     cb.add(EnumTypeHandler.conversion(p, storedAs(field, t, env)));
                 } else {
                     cb.add("$L", p);
@@ -442,8 +441,6 @@ final class QueryMethodFactory {
                         env.getElementUtils());
                 if (handler.isPresent()) {
                     cb.add(handler.get().generateParameterConversion(field, p));
-                } else if (isEnum(field.asType(), env)) {
-                    cb.add(EnumTypeHandler.conversion(p, EnumType.STRING));
                 } else {
                     cb.add("$L", p);
                 }
@@ -462,19 +459,13 @@ final class QueryMethodFactory {
         return type != null && type.getKind() == ElementKind.ENUM;
     }
 
-    private static boolean isEnum(TypeMirror type, ProcessingEnvironment env) {
-        Element element = env.getTypeUtils().asElement(type);
-        return element != null && element.getKind() == ElementKind.ENUM;
-    }
-
     /**
-     * How an enum parameter of the given type is stored: like the entity field of the same name if that is an
-     * {@code @Enumerated} field of the same type, by name otherwise.
+     * How an enum parameter of the given type is stored: like the entity field of the same name and type if
+     * there is one, by name otherwise.
      */
     private static EnumType storedAs(VariableElement field, TypeName type, ProcessingEnvironment env) {
-        if (field != null && field.getAnnotation(Enumerated.class) != null
-                && TypeName.get(env.getTypeUtils().erasure(field.asType())).equals(type)) {
-            return field.getAnnotation(Enumerated.class).value();
+        if (field != null && TypeName.get(env.getTypeUtils().erasure(field.asType())).equals(type)) {
+            return EnumTypeHandler.storedAs(field);
         }
         return EnumType.STRING;
     }
