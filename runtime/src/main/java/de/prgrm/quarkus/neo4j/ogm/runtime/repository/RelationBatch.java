@@ -3,7 +3,7 @@ package de.prgrm.quarkus.neo4j.ogm.runtime.repository;
 import java.util.ArrayList;
 import java.util.List;
 
-import org.neo4j.driver.QueryRunner;
+import org.neo4j.driver.SimpleQueryRunner;
 
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.ReactiveRelationLoader;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.RelationLoader;
@@ -51,7 +51,7 @@ public final class RelationBatch {
      * Loads the next traversal level for related entities of one type and applies their post-load
      * converters afterwards.
      */
-    public static <R> void loadNested(Repository<R> repository, List<R> items, int depth, QueryRunner runner) {
+    public static <R> void loadNested(Repository<R> repository, List<R> items, int depth, SimpleQueryRunner runner) {
         if (items.isEmpty()) {
             return;
         }
@@ -65,7 +65,7 @@ public final class RelationBatch {
     }
 
     /**
-     * Reactive variant of {@link #loadNested(Repository, List, int, QueryRunner)}.
+     * Reactive variant of {@link #loadNested(Repository, List, int, SimpleQueryRunner)}.
      */
     public static <R> Uni<Void> loadNested(ReactiveRepository<R> repository, List<R> items, int depth,
             ReactiveRelationVisitor.VisitorContext ctx) {

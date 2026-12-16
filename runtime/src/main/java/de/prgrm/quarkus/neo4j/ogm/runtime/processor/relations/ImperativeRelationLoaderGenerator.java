@@ -19,7 +19,7 @@ import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.RelationLoader;
  */
 public class ImperativeRelationLoaderGenerator extends AbstractRelationLoaderGenerator {
 
-    private static final ClassName QUERY_RUNNER = ClassName.get("org.neo4j.driver", "QueryRunner");
+    private static final ClassName QUERY_RUNNER = ClassName.get("org.neo4j.driver", "SimpleQueryRunner");
 
     @Override
     public void generateRelationLoader(
