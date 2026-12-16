@@ -22,21 +22,6 @@
             <artifactId>quarkus-neo4j</artifactId>
             <version>${quarkus.neo4j.version}</version>
         </dependency>
-
-        <!-- JavaPoet for code generation -->
-        <dependency>
-            <groupId>com.palantir.javapoet</groupId>
-            <artifactId>javapoet</artifactId>
-            <version>${javapoet.version}</version>
-        </dependency>
-
-        <!-- AutoService for annotation processing -->
-        <dependency>
-            <groupId>com.google.auto.service</groupId>
-            <artifactId>auto-service</artifactId>
-            <version>1.1.1</version>
-            <scope>provided</scope>
-        </dependency>
     </dependencies>
 
     <build>
@@ -87,11 +72,6 @@
                                     <groupId>io.quarkus</groupId>
                                     <artifactId>quarkus-extension-processor</artifactId>
                                     <version>${quarkus.version}</version>
-                                </path>
-                                <path>
-                                    <groupId>com.google.auto.service</groupId>
-                                    <artifactId>auto-service</artifactId>
-                                    <version>1.1.1</version>
                                 </path>
                             </annotationProcessorPaths>
                         </configuration>

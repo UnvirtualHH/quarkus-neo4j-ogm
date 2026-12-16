@@ -19,6 +19,23 @@ For instance, with Maven, add the following dependency to your POM file:
 </dependency>
 ----
 
+The mappers and repositories are generated at compile time by an annotation processor. Register it in the
+`maven-compiler-plugin`:
+
+[source,xml,subs=attributes+]
+----
+<annotationProcessorPaths>
+    <path>
+        <groupId>de.prgrm.quarkus-neo4j-ogm</groupId>
+        <artifactId>quarkus-neo4j-ogm-processor</artifactId>
+        <version>{project-version}</version>
+    </path>
+</annotationProcessorPaths>
+----
+
+With Gradle, add `de.prgrm.quarkus-neo4j-ogm:quarkus-neo4j-ogm-processor` to the `annotationProcessor`
+configuration.
+
 [[extension-configuration-reference]]
 == Extension Configuration Reference
 

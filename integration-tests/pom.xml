@@ -59,7 +59,7 @@
                     <annotationProcessorPaths>
                         <dependency>
                             <groupId>de.prgrm.quarkus-neo4j-ogm</groupId>
-                            <artifactId>quarkus-neo4j-ogm</artifactId>
+                            <artifactId>quarkus-neo4j-ogm-processor</artifactId>
                             <version>${project.version}</version>
                         </dependency>
                     </annotationProcessorPaths>

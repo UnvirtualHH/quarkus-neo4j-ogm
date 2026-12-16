@@ -53,7 +53,8 @@ This extension bridges the gap between Neo4j's powerful graph database capabilit
 
 ### Installation
 
-Add the dependency to your `pom.xml`:
+Add the extension and register its annotation processor, which generates mappers and repositories at
+compile time, in your `pom.xml`:
 
 ```xml
 <dependency>
@@ -62,6 +63,37 @@ Add the dependency to your `pom.xml`:
     <version>2.0.0</version>
 </dependency>
 ```
+
+```xml
+<plugin>
+    <artifactId>maven-compiler-plugin</artifactId>
+    <configuration>
+        <annotationProcessorPaths>
+            <path>
+                <groupId>de.prgrm.quarkus-neo4j-ogm</groupId>
+                <artifactId>quarkus-neo4j-ogm-processor</artifactId>
+                <version>2.0.0</version>
+            </path>
+            <!-- other processors (Lombok, MapStruct, ...) go here as well -->
+        </annotationProcessorPaths>
+    </configuration>
+</plugin>
+```
+
+With Gradle:
+
+```kotlin
+implementation("de.prgrm.quarkus-neo4j-ogm:quarkus-neo4j-ogm:2.0.0")
+annotationProcessor("de.prgrm.quarkus-neo4j-ogm:quarkus-neo4j-ogm-processor:2.0.0")
+```
+
+The processor and its code generation library (JavaPoet) are only needed by the compiler and do not end up
+in your application.
+
+> **Upgrading from 1.x:** the annotation processor moved from `quarkus-neo4j-ogm` into its own artifact
+> `quarkus-neo4j-ogm-processor`. Replace `quarkus-neo4j-ogm` with `quarkus-neo4j-ogm-processor` in
+> `annotationProcessorPaths` (Gradle: `annotationProcessor`), or add it there if you relied on processor
+> discovery from the classpath, which current JDKs (23+) no longer do by default.
 
 ### Configuration
 
@@ -578,7 +610,8 @@ Annotation Processor
 
 **Problem**: Generated classes not found
 ```bash
-# Solution: Ensure annotation processing is enabled
+# Solution: Register quarkus-neo4j-ogm-processor in annotationProcessorPaths
+# (see Installation), then rebuild
 mvn clean compile
 ```
 
