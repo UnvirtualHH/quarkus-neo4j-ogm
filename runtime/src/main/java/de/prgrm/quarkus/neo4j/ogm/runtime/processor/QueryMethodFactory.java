@@ -20,6 +20,13 @@ import de.prgrm.quarkus.neo4j.ogm.runtime.processor.util.MapperUtil;
 
 final class QueryMethodFactory {
 
+    /**
+     * Builds the parameter map of generated methods; unlike {@code Map.of} it allows {@code null} values and
+     * any number of parameters.
+     */
+    private static final ClassName QUERY_PARAMETERS = ClassName.get(
+            "de.prgrm.quarkus.neo4j.ogm.runtime.repository.util", "QueryParameters");
+
     private static final Pattern PARAM_PATTERN = Pattern.compile("\\$([A-Za-z_][A-Za-z0-9_]*)");
 
     private QueryMethodFactory() {
@@ -134,11 +141,13 @@ final class QueryMethodFactory {
             }
         }
 
+        // The reactive repository streams lists as Multi; the method returns Uni<List<T>>.
+        String suffix = (reactive && returnType == ReturnType.LIST) ? ".collect().asList()" : "";
         ClassName mapClass = ClassName.get("java.util", "Map");
         if (paramNames.isEmpty()) {
-            mb.addStatement("return $L(query, $T.of())", repoCall, mapClass);
+            mb.addStatement("return $L(query, $T.of())" + suffix, repoCall, mapClass);
         } else {
-            mb.addStatement("return $L(query, $T.of(" + mapArgs + "))", repoCall, mapClass);
+            mb.addStatement("return $L(query, $T.of(" + mapArgs + "))" + suffix, repoCall, QUERY_PARAMETERS);
         }
 
         return mb.build();
@@ -199,7 +208,7 @@ final class QueryMethodFactory {
         if (paramNames.isEmpty()) {
             mb.addStatement("return $L(query, $T.of(), $L)", repoCall, mapClass, mapperLambda);
         } else {
-            mb.addStatement("return $L(query, $T.of(" + mapArgs + "), $L)", repoCall, mapClass, mapperLambda);
+            mb.addStatement("return $L(query, $T.of(" + mapArgs + "), $L)", repoCall, QUERY_PARAMETERS, mapperLambda);
         }
 
         return mb.build();
@@ -336,10 +345,12 @@ final class QueryMethodFactory {
                     ClassName.get("io.smallrye.mutiny", "Uni"),
                     ClassName.get(Void.class)));
 
+            // executeQuery streams a Multi; drain it and complete the Uni<Void>.
+            String suffix = repoCall.equals("executeQuery") ? ".collect().asList().replaceWithVoid()" : "";
             if (paramNames.isEmpty()) {
-                mb.addStatement("return $L(query, $T.of())", repoCall, mapClass);
+                mb.addStatement("return $L(query, $T.of())" + suffix, repoCall, mapClass);
             } else {
-                mb.addStatement("return $L(query, $T.of(" + mapArgs + "))", repoCall, mapClass);
+                mb.addStatement("return $L(query, $T.of(" + mapArgs + "))" + suffix, repoCall, QUERY_PARAMETERS);
             }
         } else {
             mb.returns(TypeName.VOID);
@@ -347,7 +358,7 @@ final class QueryMethodFactory {
             if (paramNames.isEmpty()) {
                 mb.addStatement("$L(query, $T.of())", repoCall, mapClass);
             } else {
-                mb.addStatement("$L(query, $T.of(" + mapArgs + "))", repoCall, mapClass);
+                mb.addStatement("$L(query, $T.of(" + mapArgs + "))", repoCall, QUERY_PARAMETERS);
             }
         }
         return mb.build();
@@ -390,7 +401,7 @@ final class QueryMethodFactory {
         if (paramNames.isEmpty()) {
             mb.addStatement("return $L(query, $T.of(), $L)", repoCall, mapClass, mapperLambda);
         } else {
-            mb.addStatement("return $L(query, $T.of(" + mapArgs + "), $L)", repoCall, mapClass, mapperLambda);
+            mb.addStatement("return $L(query, $T.of(" + mapArgs + "), $L)", repoCall, QUERY_PARAMETERS, mapperLambda);
         }
 
         return mb.build();

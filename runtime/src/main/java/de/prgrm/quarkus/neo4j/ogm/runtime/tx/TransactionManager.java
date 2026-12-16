@@ -11,6 +11,8 @@ public class TransactionManager {
     private static final Logger LOG = Logger.getLogger(TransactionManager.class);
     private static final ThreadLocal<Transaction> CURRENT_TX = new ThreadLocal<>();
     private static final ThreadLocal<Session> CURRENT_SESSION = new ThreadLocal<>();
+    /** Set while a transaction scope (e.g. a {@code @Transactional} method) is active on this thread. */
+    private static final ThreadLocal<Boolean> SCOPE = new ThreadLocal<>();
 
     private final Driver driver;
 
@@ -40,7 +42,29 @@ public class TransactionManager {
         return tx;
     }
 
+    /**
+     * Starts a transaction scope on this thread without opening a session. The transaction is begun
+     * lazily by the first {@link #getOrCreateTransaction()} (i.e. the first repository operation), so a
+     * transactional method that never touches Neo4j costs nothing. End the scope with
+     * {@link #commitAndClose()} or {@link #rollbackAndClose()}.
+     */
+    public void beginScope() {
+        SCOPE.set(Boolean.TRUE);
+        log("SCOPE BEGIN");
+    }
+
+    /**
+     * Whether repository operations on this thread join a surrounding transaction: a transaction scope is
+     * active (its transaction may not have been begun yet) or a transaction is open.
+     */
     public boolean isTransactionActive() {
+        return Boolean.TRUE.equals(SCOPE.get()) || isTransactionStarted();
+    }
+
+    /**
+     * Whether a transaction has actually been begun on this thread.
+     */
+    public boolean isTransactionStarted() {
         Transaction tx = CURRENT_TX.get();
         return tx != null && tx.isOpen();
     }
@@ -92,6 +116,7 @@ public class TransactionManager {
             // Always remove ThreadLocal first to prevent memory leaks
             CURRENT_TX.remove();
             CURRENT_SESSION.remove();
+            SCOPE.remove();
 
             try {
                 if (tx != null && tx.isOpen()) {
@@ -115,6 +140,7 @@ public class TransactionManager {
             try {
                 CURRENT_TX.remove();
                 CURRENT_SESSION.remove();
+                SCOPE.remove();
             } catch (Exception ignored) {
             }
             throw e;
