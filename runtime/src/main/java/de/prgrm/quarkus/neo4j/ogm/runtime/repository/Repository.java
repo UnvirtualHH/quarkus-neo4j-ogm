@@ -19,6 +19,7 @@ import de.prgrm.quarkus.neo4j.ogm.runtime.repository.util.Filter;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.util.Pageable;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.util.Paged;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.util.Sortable;
+import de.prgrm.quarkus.neo4j.ogm.runtime.tx.Neo4jSessions;
 import de.prgrm.quarkus.neo4j.ogm.runtime.tx.TransactionManager;
 
 public abstract class Repository<T> {
@@ -84,51 +85,68 @@ public abstract class Repository<T> {
         return relationLoader;
     }
 
-    // ========================= Transaction Helpers (mit Übersetzung) =========================
+    // ========================= Transaction Helpers =========================
 
-    private <R> R inWriteTx(Function<Transaction, R> work) {
+    /*
+     * Outside a @Transactional method every operation runs as a managed transaction
+     * (Session#executeRead / #executeWrite):
+     * - reads are sent with access mode READ, so a cluster can route them to followers/read replicas;
+     * - transient failures (leader switch, deadlock, lost connection) are retried by the driver.
+     * The work may therefore run more than once. It must only depend on its transaction; the per-operation
+     * traversal state is reset at the start of every attempt (see beginAttempt). Exceptions are translated
+     * outside the callback, otherwise the driver could no longer recognise retryable errors.
+     *
+     * Inside a @Transactional method the work joins the surrounding transaction and is not retried:
+     * retrying is only safe for the whole method, which the interceptor does not do.
+     */
+
+    private <R> R inWriteTx(Function<SimpleQueryRunner, R> work) {
         try {
             if (txManager != null && txManager.isTransactionActive()) {
                 return work.apply(txManager.getOrCreateTransaction());
             }
-            try (Session session = driver.session();
-                    Transaction tx = session.beginTransaction()) {
-                R result = work.apply(tx);
-                tx.commit();
-                return result;
+            try (Session session = driver.session(Neo4jSessions.write(driver))) {
+                return session.executeWrite(tx -> {
+                    beginAttempt();
+                    return work.apply(tx);
+                });
             }
         } catch (Exception e) {
             throw Neo4jExceptionTranslator.translate(e, "write-tx");
         }
     }
 
-    private void inWriteTxVoid(Consumer<Transaction> work) {
-        try {
-            if (txManager != null && txManager.isTransactionActive()) {
-                work.accept(txManager.getOrCreateTransaction());
-                return;
-            }
-            try (Session session = driver.session();
-                    Transaction tx = session.beginTransaction()) {
-                work.accept(tx);
-                tx.commit();
-            }
-        } catch (Exception e) {
-            throw Neo4jExceptionTranslator.translate(e, "write-tx");
-        }
+    private void inWriteTxVoid(Consumer<SimpleQueryRunner> work) {
+        inWriteTx(tx -> {
+            work.accept(tx);
+            return null;
+        });
     }
 
-    private <R> R inReadTx(Function<Transaction, R> work) {
+    private <R> R inReadTx(Function<SimpleQueryRunner, R> work) {
         try {
             if (txManager != null && txManager.isTransactionActive()) {
                 return work.apply(txManager.getOrCreateTransaction());
             }
-            try (Session session = driver.session();
-                    Transaction tx = session.beginTransaction()) {
-                return work.apply(tx);
+            try (Session session = driver.session(Neo4jSessions.read(driver))) {
+                return session.executeRead(tx -> {
+                    beginAttempt();
+                    return work.apply(tx);
+                });
             }
         } catch (Exception e) {
             throw Neo4jExceptionTranslator.translate(e, "read-tx");
+        }
+    }
+
+    /**
+     * Resets the traversal state (visited and persisted entities) before an attempt of a managed
+     * transaction. A retried attempt must not see the state of the failed one: relationships would be
+     * skipped as "already loaded" or "already persisted".
+     */
+    private void beginAttempt() {
+        if (relationVisitor != null) {
+            relationVisitor.reset();
         }
     }
 
@@ -451,7 +469,7 @@ public abstract class Repository<T> {
         }
     }
 
-    private T createInternal(Transaction tx, EntityWithRelations entity) {
+    private T createInternal(SimpleQueryRunner tx, EntityWithRelations entity) {
         Map<String, Object> props = entity.getProperties();
         String idProp = entityMapper.getNodeIdPropertyName();
         Object id = props.get(idProp);
@@ -841,7 +859,7 @@ public abstract class Repository<T> {
      * Loads the relationships of the given root entities in batches (one query per relationship field
      * and traversal level) inside the given transaction, then applies the post-load converters.
      */
-    protected void loadRelations(List<T> entities, QueryRunner runner) {
+    protected void loadRelations(List<T> entities, SimpleQueryRunner runner) {
         if (entities.isEmpty()) {
             return;
         }
@@ -862,7 +880,7 @@ public abstract class Repository<T> {
      * @param sourceIds the ids of the source entities
      * @return the related entities per source id key (see {@link RelationBatch#key(Object)})
      */
-    public Map<Object, List<T>> queryRelated(QueryRunner runner, String cypher, List<Object> sourceIds) {
+    public Map<Object, List<T>> queryRelated(SimpleQueryRunner runner, String cypher, List<Object> sourceIds) {
         Map<Object, List<T>> related = new HashMap<>();
         for (List<Object> chunk : RelationBatch.chunks(sourceIds)) {
             runner.run(cypher, Values.parameters("ids", chunk)).forEachRemaining(rec -> related
@@ -881,7 +899,7 @@ public abstract class Repository<T> {
     // ========================= Relationship Persistence =========================
 
     private void persistRelationships(
-            Transaction tx,
+            SimpleQueryRunner tx,
             String sourceLabel,
             Object fromId,
             List<RelationshipData> relationships,

@@ -20,7 +20,7 @@ public class ReactiveTransactionManager {
     }
 
     public Uni<ReactiveTxContext> begin() {
-        ReactiveSession session = driver.session(ReactiveSession.class);
+        ReactiveSession session = driver.session(ReactiveSession.class, Neo4jSessions.write(driver));
         return Uni.createFrom().publisher(session.beginTransaction())
                 .map(tx -> new ReactiveTxContext(UUID.randomUUID(), session, tx, true))
                 // close the session reactively on failure; a bare session.close() returns an

@@ -25,6 +25,7 @@ import de.prgrm.quarkus.neo4j.ogm.runtime.repository.util.Filter;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.util.Pageable;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.util.Paged;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.util.Sortable;
+import de.prgrm.quarkus.neo4j.ogm.runtime.tx.Neo4jSessions;
 import de.prgrm.quarkus.neo4j.ogm.runtime.tx.ReactiveTransactionManager;
 import de.prgrm.quarkus.neo4j.ogm.runtime.tx.ReactiveTransactionManager.ReactiveTxContext;
 import io.smallrye.mutiny.Multi;
@@ -706,7 +707,7 @@ public abstract class ReactiveRepository<T> {
         }
         // fallback: open/close per call
         return Multi.createFrom().resource(
-                () -> driver.session(ReactiveSession.class),
+                () -> driver.session(ReactiveSession.class, Neo4jSessions.write(driver)),
                 session -> session.executeWrite(tx -> {
                     var result = tx.run(cypher, Values.value(params));
                     return Multi.createFrom().publisher(result)
@@ -731,7 +732,7 @@ public abstract class ReactiveRepository<T> {
         }
         // fallback: open/close per call
         return Multi.createFrom().resource(
-                () -> driver.session(ReactiveSession.class),
+                () -> driver.session(ReactiveSession.class, Neo4jSessions.read(driver)),
                 session -> session.executeRead(tx -> {
                     var result = tx.run(cypher, Values.value(params));
                     return Multi.createFrom().publisher(result)
@@ -753,7 +754,8 @@ public abstract class ReactiveRepository<T> {
         }
         // fallback: open/close per call
         return Multi.createFrom().resource(
-                () -> driver.session(ReactiveSession.class),
+                () -> driver.session(ReactiveSession.class,
+                        readOnly ? Neo4jSessions.read(driver) : Neo4jSessions.write(driver)),
                 session -> {
                     if (readOnly) {
                         return session.executeRead(tx -> Multi.createFrom().publisher(tx.run(cypher, Values.value(params)))

@@ -31,9 +31,7 @@ public class TransactionManager {
     public Transaction getOrCreateTransaction(AccessMode mode) {
         Transaction tx = CURRENT_TX.get();
         if (tx == null) {
-            Session session = driver.session(SessionConfig.builder()
-                    .withDefaultAccessMode(mode)
-                    .build());
+            Session session = driver.session(Neo4jSessions.config(driver, mode));
             tx = session.beginTransaction();
             CURRENT_SESSION.set(session);
             CURRENT_TX.set(tx);

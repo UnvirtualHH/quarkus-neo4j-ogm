@@ -2,14 +2,14 @@ package de.prgrm.quarkus.neo4j.ogm.runtime.mapping;
 
 import java.util.List;
 
-import org.neo4j.driver.QueryRunner;
+import org.neo4j.driver.SimpleQueryRunner;
 
 /**
  * Loads the relationships of entities of one type. Implementations are generated at compile time.
  *
  * <p>
  * Loading is breadth-first and batched: one query per relationship field and traversal level for the
- * whole batch, instead of one query per entity (N+1). All queries run on the given {@link QueryRunner},
+ * whole batch, instead of one query per entity (N+1). All queries run on the given {@link SimpleQueryRunner},
  * i.e. inside the transaction of the calling repository operation.
  *
  * @param <T> entity type
@@ -24,5 +24,5 @@ public interface RelationLoader<T> {
      * @param currentDepth the traversal depth of {@code entities} (roots are depth 0)
      * @param runner the transaction to run the queries in
      */
-    void loadRelations(List<T> entities, int currentDepth, QueryRunner runner);
+    void loadRelations(List<T> entities, int currentDepth, SimpleQueryRunner runner);
 }
