@@ -479,7 +479,7 @@ Both `Repository<T>` and `ReactiveRepository<T>` provide:
 - `@Property(name)`: Custom property name in database
 - `@Relationship(type, direction)`: Defines relationship
 - `@Convert(converter)`: Apply custom converter
-- `@Enumerated(value)`: Enum persistence strategy
+- `@Enumerated(value)`: Enum persistence strategy, `STRING` (by name) or `ORDINAL`; enum fields without the annotation are stored by name
 - `@Transient`: Exclude field from persistence
 
 ### Relationship Entity Annotations

@@ -24,6 +24,10 @@ public final class Neo4jExceptionTranslator {
     private static final String SECURITY_UNAUTHORIZED = "Neo.ClientError.Security.Unauthorized";
 
     public static RepositoryException translate(Throwable e, String context) {
+        // Already translated (e.g. by an inner operation of a pipeline): keep it, do not nest it again.
+        if (e instanceof RepositoryException repositoryException) {
+            return repositoryException;
+        }
         // Try to extract Neo4jException from the exception or its cause using class hierarchy
         Neo4jException neo4jEx = extractNeo4jException(e);
         if (neo4jEx != null) {

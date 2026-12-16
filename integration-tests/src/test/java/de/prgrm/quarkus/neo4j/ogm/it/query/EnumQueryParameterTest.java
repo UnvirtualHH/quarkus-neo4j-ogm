@@ -20,7 +20,8 @@ import io.quarkus.test.junit.QuarkusTest;
 
 /**
  * Enum parameters of {@code @Query} methods are passed the way the entity stores the enum: by name, or by
- * ordinal for {@code @Enumerated(EnumType.ORDINAL)} fields.
+ * ordinal for {@code @Enumerated(EnumType.ORDINAL)} fields. Enum fields without {@code @Enumerated} are stored
+ * by name.
  */
 @QuarkusTest
 public class EnumQueryParameterTest {
@@ -56,6 +57,17 @@ public class EnumQueryParameterTest {
             assertEquals("TOOL", r.get("kind").asString());
             assertEquals(GadgetKind.DEVICE.ordinal(), r.get("grade").asInt());
         }
+    }
+
+    @Test
+    void enumWithoutAnnotationIsStoredByName() {
+        try (Session s = driver.session()) {
+            assertEquals("TOY", s.run("MATCH (n:Gadget {serial: 2}) RETURN n.category AS c").single().get("c").asString());
+        }
+        assertEquals(GadgetKind.TOY, gadgets.findById(2L).getCategory());
+        assertNull(gadgets.findById(3L).getCategory());
+        assertEquals(List.of(2L), serials(gadgets.findByCategory(GadgetKind.TOY)));
+        assertEquals(List.of(1L), serials(reactiveGadgets.findByCategory(GadgetKind.TOOL).await().indefinitely()));
     }
 
     @Test
@@ -104,6 +116,7 @@ public class EnumQueryParameterTest {
         g.setName("Gadget-" + serial);
         g.setKind(kind);
         g.setGrade(grade);
+        g.setCategory(kind);
         return g;
     }
 

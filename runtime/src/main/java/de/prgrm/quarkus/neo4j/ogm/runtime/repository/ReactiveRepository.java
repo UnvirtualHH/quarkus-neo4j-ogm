@@ -14,12 +14,12 @@ import org.neo4j.driver.Values;
 import org.neo4j.driver.reactive.ReactiveResult;
 import org.neo4j.driver.reactive.ReactiveSession;
 
-import de.prgrm.quarkus.neo4j.ogm.runtime.exception.RepositoryException;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.*;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.EntityMapper;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.EntityWithRelations;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.ReactiveRelationLoader;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.RelationshipData;
+import de.prgrm.quarkus.neo4j.ogm.runtime.repository.errors.Neo4jExceptionTranslator;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.util.CypherIdentifier;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.util.Filter;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.util.Pageable;
@@ -490,7 +490,7 @@ public abstract class ReactiveRepository<T> {
         return runQueryInternal(null, cypher, parameters, true)
                 .map(mapper)
                 .collect().asList()
-                .onFailure().transform(t -> new RepositoryException("Failed to execute scalar list query", t));
+                .onFailure().transform(t -> Neo4jExceptionTranslator.translate(t, "Failed to execute scalar list query"));
     }
 
     public <R> Uni<R> executeScalar(String cypher,
@@ -499,7 +499,7 @@ public abstract class ReactiveRepository<T> {
         return runQueryInternal(null, cypher, parameters, false)
                 .map(mapper)
                 .toUni()
-                .onFailure().transform(t -> new RepositoryException("Failed to execute write scalar query", t));
+                .onFailure().transform(t -> Neo4jExceptionTranslator.translate(t, "Failed to execute write scalar query"));
     }
 
     public <R> Uni<List<R>> executeScalarList(String cypher,
@@ -508,7 +508,7 @@ public abstract class ReactiveRepository<T> {
         return runQueryInternal(null, cypher, parameters, false)
                 .map(mapper)
                 .collect().asList()
-                .onFailure().transform(t -> new RepositoryException("Failed to execute write scalar list query", t));
+                .onFailure().transform(t -> Neo4jExceptionTranslator.translate(t, "Failed to execute write scalar list query"));
     }
 
     // ----------------------------------------------------------
@@ -703,7 +703,7 @@ public abstract class ReactiveRepository<T> {
                     .flatMap(ReactiveResult::consume)
                     .toUni()
                     .replaceWithVoid()
-                    .onFailure().transform(t -> new RepositoryException("Failed to execute write query", t));
+                    .onFailure().transform(t -> Neo4jExceptionTranslator.translate(t, "Failed to execute write query"));
         }
         // fallback: open/close per call
         return Multi.createFrom().resource(
@@ -716,7 +716,7 @@ public abstract class ReactiveRepository<T> {
                 }))
                 .withFinalizer(closeSession())
                 .toUni()
-                .onFailure().transform(t -> new RepositoryException("Failed to execute write query", t));
+                .onFailure().transform(t -> Neo4jExceptionTranslator.translate(t, "Failed to execute write query"));
     }
 
     // -------- Scalar --------
@@ -728,7 +728,7 @@ public abstract class ReactiveRepository<T> {
                     .onItem().transformToMultiAndConcatenate(ReactiveResult::records)
                     .map(mapper)
                     .toUni()
-                    .onFailure().transform(t -> new RepositoryException("Failed to execute scalar query", t));
+                    .onFailure().transform(t -> Neo4jExceptionTranslator.translate(t, "Failed to execute scalar query"));
         }
         // fallback: open/close per call
         return Multi.createFrom().resource(
@@ -741,7 +741,7 @@ public abstract class ReactiveRepository<T> {
                 }))
                 .withFinalizer(closeSession())
                 .toUni()
-                .onFailure().transform(t -> new RepositoryException("Failed to execute scalar query", t));
+                .onFailure().transform(t -> Neo4jExceptionTranslator.translate(t, "Failed to execute scalar query"));
     }
 
     // -------- Internal main runner --------
@@ -750,7 +750,7 @@ public abstract class ReactiveRepository<T> {
             var result = ctx.getTx().run(cypher, Values.value(params));
             return Multi.createFrom().publisher(result)
                     .onItem().transformToMultiAndConcatenate(ReactiveResult::records)
-                    .onFailure().transform(t -> new RepositoryException("Failed to execute query", t));
+                    .onFailure().transform(t -> Neo4jExceptionTranslator.translate(t, "Failed to execute query"));
         }
         // fallback: open/close per call
         return Multi.createFrom().resource(
@@ -766,7 +766,7 @@ public abstract class ReactiveRepository<T> {
                     }
                 })
                 .withFinalizer(closeSession())
-                .onFailure().transform(t -> new RepositoryException("Failed to execute query", t));
+                .onFailure().transform(t -> Neo4jExceptionTranslator.translate(t, "Failed to execute query"));
     }
 
     // ----------------------------------------------------------
