@@ -329,9 +329,12 @@ public class MoneyConverter implements AttributeConverter<Money, Long> {
 
 ### Transactional Operations
 
-Leverage Quarkus transaction management:
+Group several repository operations into one Neo4j transaction with this extension's `@Transactional`
+or with the standard `jakarta.transaction.Transactional`:
 
 ```java
+import de.prgrm.quarkus.neo4j.ogm.runtime.tx.Transactional; // or jakarta.transaction.Transactional
+
 @ApplicationScoped
 public class TransferService {
 
@@ -355,6 +358,16 @@ public class TransferService {
     }
 }
 ```
+
+- The Neo4j transaction is begun on the first repository operation; a transactional method that does not
+  use Neo4j (e.g. a JPA-only method) opens no Neo4j session.
+- Nested transactional methods join the outermost one. It is committed when the outermost method returns
+  and rolled back when it throws any exception, checked exceptions included.
+- With `jakarta.transaction.Transactional` only the default `TxType.REQUIRED` applies, and `rollbackOn` /
+  `dontRollbackOn` are not evaluated. If the application also uses JTA (e.g. Hibernate ORM), the JTA and
+  the Neo4j transaction are independent of each other.
+- Outside a transactional method every repository operation runs in its own managed transaction: reads in
+  read mode (routable to cluster followers), and transient failures are retried automatically.
 
 ### Batch Operations
 

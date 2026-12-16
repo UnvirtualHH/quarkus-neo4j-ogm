@@ -67,6 +67,6 @@ public class UUIDTypeHandler implements TypeHandler {
 
     @Override
     public CodeBlock generateParameterConversion(String sourceVar) {
-        return CodeBlock.of("$L.toString()", sourceVar);
+        return CodeBlock.of("($L == null ? null : $L.toString())", sourceVar, sourceVar);
     }
 }

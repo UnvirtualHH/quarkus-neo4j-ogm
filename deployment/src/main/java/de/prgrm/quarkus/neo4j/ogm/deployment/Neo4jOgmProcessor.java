@@ -11,6 +11,7 @@ import io.quarkus.arc.deployment.AdditionalBeanBuildItem;
 import io.quarkus.deployment.annotations.BuildProducer;
 import io.quarkus.deployment.annotations.BuildStep;
 import io.quarkus.deployment.builditem.FeatureBuildItem;
+import io.quarkus.deployment.builditem.IndexDependencyBuildItem;
 
 class Neo4jOgmProcessor {
 
@@ -19,6 +20,16 @@ class Neo4jOgmProcessor {
     @BuildStep
     FeatureBuildItem feature() {
         return new FeatureBuildItem(FEATURE);
+    }
+
+    /**
+     * Makes {@code jakarta.transaction.Transactional} known to ArC as an interceptor binding also when no
+     * JTA extension is present (the API jar is not part of the bean archive index otherwise), so that
+     * {@code JtaTransactionalInterceptor} applies to it.
+     */
+    @BuildStep
+    IndexDependencyBuildItem indexJtaTransactional() {
+        return new IndexDependencyBuildItem("jakarta.transaction", "jakarta.transaction-api");
     }
 
     @BuildStep

@@ -63,6 +63,7 @@ public class InstantTypeHandler implements TypeHandler {
 
     @Override
     public CodeBlock generateParameterConversion(String sourceVar) {
-        return CodeBlock.of("java.time.ZonedDateTime.ofInstant($L, java.time.ZoneOffset.UTC)", sourceVar);
+        return CodeBlock.of("($L == null ? null : java.time.ZonedDateTime.ofInstant($L, java.time.ZoneOffset.UTC))",
+                sourceVar, sourceVar);
     }
 }

@@ -9,7 +9,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * Supports AND, OR, nested filters, and operators like:
  * =, <>, <, <=, >, >=, CONTAINS, STARTS WITH, ENDS WITH, IN, BETWEEN, IS NULL, IS NOT NULL
  *
- * String operators (EQ, NE, CONTAINS, STARTS_WITH, ENDS_WITH) are case-insensitive.
+ * String operators (EQ, NE, CONTAINS, STARTS_WITH, ENDS_WITH) are case-insensitive when the value is a
+ * {@code String}; other values (numbers, booleans, temporals, ...) are compared as they are.
+ * {@code EQ} / {@code NE} with a {@code null} value test for {@code IS NULL} / {@code IS NOT NULL}.
  */
 public class Filter {
 
@@ -80,16 +82,27 @@ public class Filter {
             String safeProperty = CypherIdentifier.requireValidProperty(property);
             String nodeProp = alias + "." + safeProperty;
 
-            // Case-insensitive string operators
-            boolean caseInsensitive = op == Operator.CONTAINS ||
+            Object value = (values != null && values.length > 0) ? values[0] : null;
+
+            // "= null" is never true in Cypher; compare with null the way callers mean it.
+            if (value == null && op == Operator.EQ) {
+                return nodeProp + " IS NULL";
+            }
+            if (value == null && op == Operator.NE) {
+                return nodeProp + " IS NOT NULL";
+            }
+
+            // String comparisons are case-insensitive. Only for String values: toLower() on a number,
+            // boolean or temporal value is a type error in Cypher.
+            boolean stringOperator = op == Operator.CONTAINS ||
                     op == Operator.STARTS_WITH ||
                     op == Operator.ENDS_WITH ||
                     op == Operator.EQ ||
                     op == Operator.NE;
 
-            if (caseInsensitive) {
+            if (stringOperator && value instanceof CharSequence) {
                 String paramName = generateParamName(counter);
-                params.put(paramName, values[0]);
+                params.put(paramName, value.toString());
                 return "toLower(" + nodeProp + ") "
                         + op.symbol + " toLower($" + paramName + ")";
             }
