@@ -215,6 +215,11 @@ public class MapperGenerator {
                 .addModifiers(Modifier.PUBLIC)
                 .returns(ClassName.get(EntityWithRelations.class))
                 .addParameter(TypeName.get(entityType.asType()), "entity")
+                // Cycle guard: in a cyclic object graph an entity that is already being converted
+                // further up the stack is returned as a reference (properties only) instead of
+                // recursing into its relationships again.
+                .addStatement("boolean _cycleOwner = $T.enter(entity)", ToDbCycleGuard.class)
+                .beginControlFlow("try")
                 .addStatement("$T<String,Object> properties = new $T<>()",
                         Map.class, java.util.HashMap.class)
                 .addStatement("$T<$T> relationships = new $T<>()",
@@ -229,6 +234,11 @@ public class MapperGenerator {
 
             handler.ifPresent(h -> b.addCode(h.generateToDbCode(field, "entity", "properties")));
         }
+
+        b.beginControlFlow("if (!_cycleOwner)")
+                .addStatement("return new $T($T.class, properties, relationships, $T.of())",
+                        EntityWithRelations.class, TypeName.get(entityType.asType()), Set.class)
+                .endControlFlow();
 
         // Relationships
         boolean hasPersistableRelationships = ElementFilter.fieldsIn(entityType.getEnclosedElements()).stream()
@@ -275,6 +285,12 @@ public class MapperGenerator {
                 EntityWithRelations.class,
                 TypeName.get(entityType.asType()),
                 hasPersistableRelationships ? CodeBlock.of("_persistableKeys") : CodeBlock.of("$T.of()", Set.class));
+
+        b.nextControlFlow("finally")
+                .beginControlFlow("if (_cycleOwner)")
+                .addStatement("$T.exit(entity)", ToDbCycleGuard.class)
+                .endControlFlow()
+                .endControlFlow();
 
         return b.build();
     }

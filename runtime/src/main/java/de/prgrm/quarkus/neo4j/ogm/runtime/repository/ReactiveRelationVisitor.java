@@ -44,7 +44,7 @@ public class ReactiveRelationVisitor {
         }
 
         // Circular by ID
-        if (entityId != null && ctx.visitedIds.contains(entityId)) {
+        if (entityId != null && ctx.visitedIds.contains(visitKey(entity, entityId))) {
             ctx.stats.circularReferencesPrevented++;
             return Uni.createFrom().item(false);
         }
@@ -66,7 +66,7 @@ public class ReactiveRelationVisitor {
      * so no runtime reflection is needed to read the {@code @Relationship} annotation.
      */
     public Uni<Boolean> shouldLoadRelationship(int currentDepth, int maxDepth, VisitorContext ctx) {
-        if (currentDepth >= maxDepth) {
+        if (maxDepth >= 0 && currentDepth >= maxDepth) {
             ctx.stats.depthLimitHits++;
             return Uni.createFrom().item(false);
         }
@@ -80,7 +80,7 @@ public class ReactiveRelationVisitor {
 
         Object entityId = extractEntityId(entity);
         if (entityId != null) {
-            ctx.visitedIds.add(entityId);
+            ctx.visitedIds.add(visitKey(entity, entityId));
         } else {
             ctx.visitedObjects.add(new IdentityWrapper(entity));
         }
@@ -99,7 +99,7 @@ public class ReactiveRelationVisitor {
         }
         Object entityId = extractEntityId(entity);
         if (entityId != null) {
-            return Uni.createFrom().item(ctx.visitedIds.contains(entityId));
+            return Uni.createFrom().item(ctx.visitedIds.contains(visitKey(entity, entityId)));
         }
         return Uni.createFrom().item(ctx.visitedObjects.contains(new IdentityWrapper(entity)));
     }
@@ -149,12 +149,20 @@ public class ReactiveRelationVisitor {
         return (mapper != null) ? mapper.getNodeId(entity) : null;
     }
 
+    /**
+     * Key used for cycle detection: type and id, so that equal ids of different entity types do not
+     * collide (e.g. numeric ids).
+     */
+    private Object visitKey(Object entity, Object entityId) {
+        return entityId == null ? null : entity.getClass().getName() + ":" + entityId;
+    }
+
     // -------------------- Inner classes --------------------
 
     public static class VisitorContext {
         final Set<Object> visitedIds = ConcurrentHashMap.newKeySet();
         final Set<IdentityWrapper> visitedObjects = ConcurrentHashMap.newKeySet();
-        final List<TraversalStep> traversalPath = new ArrayList<>();
+        final List<TraversalStep> traversalPath = Collections.synchronizedList(new ArrayList<>());
         final VisitorStats stats = new VisitorStats();
         final Set<String> persistedEntities = ConcurrentHashMap.newKeySet();
         int maxDepth;

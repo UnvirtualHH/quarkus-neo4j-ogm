@@ -18,6 +18,8 @@ public class TypeHandlerRegistry {
             new ConverterTypeHandler(),
             new StringTypeHandler(),
             new IntegerTypeHandler(),
+            new LongTypeHandler(),
+            new DoubleTypeHandler(),
             new BooleanTypeHandler(),
             new EnumTypeHandler(),
             new CharTypeHandler(),

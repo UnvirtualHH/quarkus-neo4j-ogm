@@ -140,12 +140,35 @@ public abstract class Repository<T> {
      *
      * @param id the ID object
      * @return the ID as a string representation
+     * @deprecated stringifies numeric ids, which then no longer match; use {@link #convertId(Object)}
      */
+    @Deprecated(since = "1.0.11", forRemoval = true)
     protected String convertIdToString(Object id) {
         if (id == null) {
             return null;
         }
         return id.toString();
+    }
+
+    /**
+     * Converts an ID object to the value stored in Neo4j: UUIDs are stored as strings, every other
+     * type (String, Long, Integer, ...) is passed through unchanged so that numeric ids still match.
+     *
+     * @param id the ID object
+     * @return the ID as stored in the database
+     */
+    protected Object convertId(Object id) {
+        if (id instanceof UUID uuid) {
+            return uuid.toString();
+        }
+        return id;
+    }
+
+    /**
+     * The validated property name of this entity's {@code @NodeId}.
+     */
+    protected String idProperty() {
+        return CypherIdentifier.requireValidProperty(entityMapper.getNodeIdPropertyName());
     }
 
     // ========================= Core Repository Methods =========================
@@ -154,8 +177,8 @@ public abstract class Repository<T> {
         try {
             return inReadTx(tx -> {
                 var result = tx.run(
-                        "MATCH (n:" + label + " {id: $id}) RETURN n AS node",
-                        Values.parameters("id", convertIdToString(id)));
+                        "MATCH (n:" + label + " {" + idProperty() + ": $id}) RETURN n AS node",
+                        Values.parameters("id", convertId(id)));
 
                 if (!result.hasNext()) {
                     throw new NotFoundRepositoryException(
@@ -177,8 +200,8 @@ public abstract class Repository<T> {
         try {
             return inReadTx(tx -> {
                 var result = tx.run(
-                        "MATCH (n:" + label + " {id: $id}) RETURN n AS node",
-                        Values.parameters("id", convertIdToString(id)));
+                        "MATCH (n:" + label + " {" + idProperty() + ": $id}) RETURN n AS node",
+                        Values.parameters("id", convertId(id)));
 
                 if (!result.hasNext()) {
                     return Optional.empty();
@@ -386,14 +409,14 @@ public abstract class Repository<T> {
         }
 
         try {
-            List<String> idStrings = ids.stream()
+            List<Object> idValues = ids.stream()
                     .filter(id -> id != null)
-                    .map(this::convertIdToString)
+                    .map(this::convertId)
                     .toList();
 
             inWriteTxVoid(tx -> tx.run(
-                    "MATCH (n:" + label + ") WHERE n.id IN $ids DETACH DELETE n",
-                    Values.parameters("ids", idStrings)).consume());
+                    "MATCH (n:" + label + ") WHERE n." + idProperty() + " IN $ids DETACH DELETE n",
+                    Values.parameters("ids", idValues)).consume());
         } finally {
             if (relationVisitor != null)
                 relationVisitor.reset();
@@ -485,8 +508,8 @@ public abstract class Repository<T> {
                 EntityWithRelations data = entityMapper.toDb(entity);
 
                 var result = tx.run(
-                        "MATCH (n:" + label + " {id: $id}) SET n += $props RETURN n AS node",
-                        Values.parameters("id", convertIdToString(id), "props", data.getProperties()));
+                        "MATCH (n:" + label + " {" + idProperty() + ": $id}) SET n += $props RETURN n AS node",
+                        Values.parameters("id", convertId(id), "props", data.getProperties()));
 
                 if (!result.hasNext()) {
                     throw new NotFoundRepositoryException(
@@ -516,11 +539,11 @@ public abstract class Repository<T> {
                 EntityWithRelations data = entityMapper.toDb(entity);
 
                 var result = tx.run(
-                        "MERGE (n:" + label + " {id: $id}) " +
+                        "MERGE (n:" + label + " {" + idProperty() + ": $id}) " +
                                 "SET n += $props " +
                                 "RETURN n AS node",
                         Values.parameters(
-                                "id", convertIdToString(id),
+                                "id", convertId(id),
                                 "props", data.getProperties()));
 
                 if (!result.hasNext()) {
@@ -551,8 +574,8 @@ public abstract class Repository<T> {
             if (id == null)
                 throw new IllegalArgumentException("ID cannot be null");
             inWriteTxVoid(
-                    tx -> tx.run("MATCH (n:" + label + " {id: $id}) DETACH DELETE n",
-                            Values.parameters("id", convertIdToString(id)))
+                    tx -> tx.run("MATCH (n:" + label + " {" + idProperty() + ": $id}) DETACH DELETE n",
+                            Values.parameters("id", convertId(id)))
                             .consume());
         } finally {
             if (relationVisitor != null)
@@ -563,8 +586,8 @@ public abstract class Repository<T> {
     public boolean existsById(Object id) {
         try {
             return inReadTx(tx -> {
-                var result = tx.run("MATCH (n:" + label + " {id: $id}) RETURN count(n) > 0 AS exists",
-                        Values.parameters("id", convertIdToString(id)));
+                var result = tx.run("MATCH (n:" + label + " {" + idProperty() + ": $id}) RETURN count(n) > 0 AS exists",
+                        Values.parameters("id", convertId(id)));
                 return result.single().get("exists").asBoolean();
             });
         } finally {
@@ -605,6 +628,20 @@ public abstract class Repository<T> {
             if (relationVisitor != null)
                 relationVisitor.reset();
         }
+    }
+
+    /**
+     * Runs a read query and maps the returned nodes <em>without</em> loading their relationships and
+     * without touching the traversal state. Used by the generated relation loaders, which drive the
+     * traversal (depth limit, cycle detection) themselves.
+     *
+     * @param cypher the query; must return the nodes as its first column
+     * @param parameters the query parameters
+     * @return the mapped entities, relationships not loaded
+     */
+    public List<T> queryWithoutRelations(String cypher, Map<String, Object> parameters) {
+        return inReadTx(tx -> tx.run(cypher, Values.value(parameters))
+                .list(rec -> entityMapper.map(rec, resolveAlias(rec))));
     }
 
     public List<T> query(String cypher, Map<String, Object> parameters, Pageable pageable, Sortable sortable) {
@@ -899,22 +936,27 @@ public abstract class Repository<T> {
 
             String deleteQuery = switch (direction) {
                 case "OUTGOING" ->
-                    "MATCH (n:" + sourceLabel + " {id: $id})-[r:" + relType + "]->(:" + targetLabel + ") DELETE r";
+                    "MATCH (n:" + sourceLabel + " {" + idProperty() + ": $id})-[r:" + relType + "]->(:" + targetLabel
+                            + ") DELETE r";
                 case "INCOMING" ->
-                    "MATCH (n:" + sourceLabel + " {id: $id})<-[r:" + relType + "]-(:" + targetLabel + ") DELETE r";
+                    "MATCH (n:" + sourceLabel + " {" + idProperty() + ": $id})<-[r:" + relType + "]-(:" + targetLabel
+                            + ") DELETE r";
                 case "UNDIRECTED" ->
-                    "MATCH (n:" + sourceLabel + " {id: $id})-[r:" + relType + "]-(:" + targetLabel + ") DELETE r";
+                    "MATCH (n:" + sourceLabel + " {" + idProperty() + ": $id})-[r:" + relType + "]-(:" + targetLabel
+                            + ") DELETE r";
                 case "BOTH" -> {
                     // Delete both directions
-                    tx.run("MATCH (n:" + sourceLabel + " {id: $id})-[r:" + relType + "]->(:" + targetLabel + ") DELETE r",
-                            Values.parameters("id", convertIdToString(fromId)));
-                    yield "MATCH (n:" + sourceLabel + " {id: $id})<-[r:" + relType + "]-(:" + targetLabel + ") DELETE r";
+                    tx.run("MATCH (n:" + sourceLabel + " {" + idProperty() + ": $id})-[r:" + relType + "]->(:" + targetLabel
+                            + ") DELETE r",
+                            Values.parameters("id", convertId(fromId)));
+                    yield "MATCH (n:" + sourceLabel + " {" + idProperty() + ": $id})<-[r:" + relType + "]-(:" + targetLabel
+                            + ") DELETE r";
                 }
                 default -> null;
             };
 
             if (deleteQuery != null) {
-                tx.run(deleteQuery, Values.parameters("id", convertIdToString(fromId)));
+                tx.run(deleteQuery, Values.parameters("id", convertId(fromId)));
             }
         }
 
@@ -966,38 +1008,41 @@ public abstract class Repository<T> {
 
             String targetLabel = targetRepo.label;
 
+            String sourceIdProperty = idProperty();
+            String targetIdProperty = targetRepo.idProperty();
+
             Map<String, Object> params = Map.of(
-                    "from", fromId.toString(),
-                    "to", toId.toString());
+                    "from", convertId(fromId),
+                    "to", convertId(toId));
 
             switch (rel.getDirection()) {
                 case OUTGOING -> tx.run(
-                        "MATCH (a:" + sourceLabel + " {id: $from}), " +
-                                "      (b:" + targetLabel + " {id: $to}) " +
+                        "MATCH (a:" + sourceLabel + " {" + sourceIdProperty + ": $from}), " +
+                                "      (b:" + targetLabel + " {" + targetIdProperty + ": $to}) " +
                                 "MERGE (a)-[:" + rel.getType() + "]->(b)",
                         params);
 
                 case INCOMING -> tx.run(
-                        "MATCH (a:" + sourceLabel + " {id: $from}), " +
-                                "      (b:" + targetLabel + " {id: $to}) " +
+                        "MATCH (a:" + sourceLabel + " {" + sourceIdProperty + ": $from}), " +
+                                "      (b:" + targetLabel + " {" + targetIdProperty + ": $to}) " +
                                 "MERGE (a)<-[:" + rel.getType() + "]-(b)",
                         params);
 
                 case UNDIRECTED -> tx.run(
-                        "MATCH (a:" + sourceLabel + " {id: $from}), " +
-                                "      (b:" + targetLabel + " {id: $to}) " +
+                        "MATCH (a:" + sourceLabel + " {" + sourceIdProperty + ": $from}), " +
+                                "      (b:" + targetLabel + " {" + targetIdProperty + ": $to}) " +
                                 "MERGE (a)-[:" + rel.getType() + "]-(b)",
                         params);
 
                 case BOTH -> {
                     tx.run(
-                            "MATCH (a:" + sourceLabel + " {id: $from}), " +
-                                    "      (b:" + targetLabel + " {id: $to}) " +
+                            "MATCH (a:" + sourceLabel + " {" + sourceIdProperty + ": $from}), " +
+                                    "      (b:" + targetLabel + " {" + targetIdProperty + ": $to}) " +
                                     "MERGE (a)-[:" + rel.getType() + "]->(b)",
                             params);
                     tx.run(
-                            "MATCH (a:" + sourceLabel + " {id: $from}), " +
-                                    "      (b:" + targetLabel + " {id: $to}) " +
+                            "MATCH (a:" + sourceLabel + " {" + sourceIdProperty + ": $from}), " +
+                                    "      (b:" + targetLabel + " {" + targetIdProperty + ": $to}) " +
                                     "MERGE (a)<-[:" + rel.getType() + "]-(b)",
                             params);
                 }

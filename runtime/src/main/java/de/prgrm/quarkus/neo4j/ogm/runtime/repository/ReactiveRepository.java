@@ -45,9 +45,6 @@ public abstract class ReactiveRepository<T> {
     protected final ReactiveRelationVisitor relationVisitor;
     protected final ReactiveTransactionManager txManager;
 
-    /** Shared visitor context across traversal */
-    protected ReactiveRelationVisitor.VisitorContext visitorContext;
-
     /**
      * No-args constructor for CDI proxy generation only.
      * Do not use directly - use the constructor with dependencies.
@@ -59,7 +56,6 @@ public abstract class ReactiveRepository<T> {
         this.reactiveRegistry = null;
         this.relationLoader = null;
         this.relationVisitor = null;
-        this.visitorContext = null;
         this.txManager = null;
     }
 
@@ -84,7 +80,6 @@ public abstract class ReactiveRepository<T> {
         this.reactiveRegistry = reactiveRegistry;
         this.relationLoader = relationLoader;
         this.relationVisitor = relationVisitor;
-        this.visitorContext = null;
         this.txManager = txManager;
     }
 
@@ -95,26 +90,36 @@ public abstract class ReactiveRepository<T> {
     // ----------------------------------------------------------
 
     /**
-     * Create a new visitor context if none exists yet.
-     * Does NOT overwrite an existing one to allow propagation.
+     * Creates a fresh traversal context. The repository is application scoped and shared by all
+     * concurrent callers, so traversal state must never live in a field: every load of a root entity
+     * and every persist operation gets its own context.
      */
-    private void resetVisitor() {
-        if (relationVisitor != null && this.visitorContext == null) {
-            this.visitorContext = relationVisitor.newContext();
-        }
+    private ReactiveRelationVisitor.VisitorContext newVisitorContext() {
+        return relationVisitor != null ? relationVisitor.newContext() : null;
     }
 
-    /** Allow external components (RelationLoader) to pass a shared context. */
+    /**
+     * @deprecated traversal state is per operation now; this method has no effect.
+     */
+    @Deprecated(since = "1.0.11", forRemoval = true)
     public void setVisitorContext(ReactiveRelationVisitor.VisitorContext ctx) {
-        this.visitorContext = ctx;
+        // no-op: a shared context leaked traversal state between concurrent callers
     }
 
+    /**
+     * @deprecated traversal state is per operation now; always returns {@code null}.
+     */
+    @Deprecated(since = "1.0.11", forRemoval = true)
     public ReactiveRelationVisitor.VisitorStats getVisitorStats() {
-        return visitorContext != null ? visitorContext.getStats() : null;
+        return null;
     }
 
+    /**
+     * @deprecated traversal state is per operation now; always returns an empty list.
+     */
+    @Deprecated(since = "1.0.11", forRemoval = true)
     public List<ReactiveRelationVisitor.TraversalStep> getTraversalPath() {
-        return visitorContext != null ? visitorContext.traversalPath : List.of();
+        return List.of();
     }
 
     // ----------------------------------------------------------
@@ -128,6 +133,7 @@ public abstract class ReactiveRepository<T> {
      * @param id the ID object
      * @return the ID as a string representation
      */
+    @Deprecated(since = "1.0.11", forRemoval = true)
     protected String convertIdToString(Object id) {
         if (id == null) {
             return null;
@@ -135,28 +141,44 @@ public abstract class ReactiveRepository<T> {
         return id.toString();
     }
 
+    /**
+     * Converts an ID object to the value stored in Neo4j: UUIDs are stored as strings, every other
+     * type (String, Long, Integer, ...) is passed through unchanged so that numeric ids still match.
+     */
+    protected Object convertId(Object id) {
+        if (id instanceof java.util.UUID uuid) {
+            return uuid.toString();
+        }
+        return id;
+    }
+
+    /**
+     * The validated property name of this entity's {@code @NodeId}.
+     */
+    protected String idProperty() {
+        return CypherIdentifier.requireValidProperty(entityMapper.getNodeIdPropertyName());
+    }
+
     public Uni<T> findById(Object id) {
-        resetVisitor();
-        return runReadQuerySingle(null, "MATCH (n:" + label + " {id: $id}) RETURN n", Map.of("id", convertIdToString(id)))
+        return runReadQuerySingle(null, "MATCH (n:" + label + " {" + idProperty() + ": $id}) RETURN n",
+                Map.of("id", convertId(id)))
                 .flatMap(this::loadRelations);
     }
 
     public Uni<Optional<T>> findByIdOptional(Object id) {
-        resetVisitor();
-        return runReadQuerySingle(null, "MATCH (n:" + label + " {id: $id}) RETURN n", Map.of("id", convertIdToString(id)))
+        return runReadQuerySingle(null, "MATCH (n:" + label + " {" + idProperty() + ": $id}) RETURN n",
+                Map.of("id", convertId(id)))
                 .flatMap(this::loadRelations)
                 .map(Optional::ofNullable)
                 .onItem().ifNull().continueWith(Optional.empty());
     }
 
     public Multi<T> findAll() {
-        resetVisitor();
         return runReadQuery(null, "MATCH (n:" + label + ") RETURN n", Map.of())
                 .onItem().transformToUniAndMerge(this::loadRelations);
     }
 
     public Multi<T> findAll(Pageable pageable, Sortable sortable) {
-        resetVisitor();
         String sortClause = (sortable != null) ? sortable.toCypher("n") : "";
         String cypher = String.format("MATCH (n:%s) RETURN n %s SKIP $skip LIMIT $limit", label, sortClause);
         Map<String, Object> params = Map.of(
@@ -167,7 +189,6 @@ public abstract class ReactiveRepository<T> {
     }
 
     public Uni<Paged<T>> findAllPaged(Pageable pageable, Sortable sortable) {
-        resetVisitor();
         String sortClause = (sortable != null) ? sortable.toCypher("n") : "";
         String cypher = String.format("MATCH (n:%s) RETURN n %s SKIP $skip LIMIT $limit", label, sortClause);
         Map<String, Object> params = Map.of(
@@ -193,13 +214,11 @@ public abstract class ReactiveRepository<T> {
     }
 
     public Uni<T> executeReturning(String cypher, Map<String, Object> parameters) {
-        resetVisitor();
         return runWriteQuerySingle(null, cypher, parameters)
                 .flatMap(this::loadRelations);
     }
 
     public Multi<T> executeQuery(String cypher, Map<String, Object> parameters) {
-        resetVisitor();
         return runQueryInternal(null, cypher, parameters, false)
                 .map(r -> entityMapper.map(r, resolveAlias(r)))
                 .onItem().transformToUniAndMerge(this::loadRelations);
@@ -211,14 +230,13 @@ public abstract class ReactiveRepository<T> {
     }
 
     public Uni<T> create(T entity) {
-        resetVisitor();
         EntityWithRelations data = entityMapper.toDb(entity);
         Object id = entityMapper.getNodeId(entity);
 
         return runWriteQuerySingle(null, "CREATE (n:" + label + " $props) RETURN n",
                 Map.of("props", data.getProperties()))
                 .flatMap(saved -> persistRelationships(null, label, id, data.getRelationships(),
-                        data.getPersistableRelationshipKeys()).replaceWith(saved));
+                        data.getPersistableRelationshipKeys(), newVisitorContext()).replaceWith(saved));
     }
 
     /**
@@ -233,7 +251,6 @@ public abstract class ReactiveRepository<T> {
             return Uni.createFrom().item(List.of());
         }
 
-        resetVisitor();
         List<Map<String, Object>> propsList = new java.util.ArrayList<>();
         for (T entity : entities) {
             EntityWithRelations data = entityMapper.toDb(entity);
@@ -258,7 +275,6 @@ public abstract class ReactiveRepository<T> {
             return Uni.createFrom().item(List.of());
         }
 
-        resetVisitor();
         return Multi.createFrom().iterable(entities)
                 .onItem().transformToUniAndConcatenate(this::create)
                 .collect().asList();
@@ -275,14 +291,14 @@ public abstract class ReactiveRepository<T> {
             return Uni.createFrom().voidItem();
         }
 
-        List<String> idStrings = ids.stream()
+        List<Object> idValues = ids.stream()
                 .filter(id -> id != null)
-                .map(this::convertIdToString)
+                .map(this::convertId)
                 .toList();
 
         return runWriteQueryVoid(null,
-                "MATCH (n:" + label + ") WHERE n.id IN $ids DETACH DELETE n",
-                Map.of("ids", idStrings));
+                "MATCH (n:" + label + ") WHERE n." + idProperty() + " IN $ids DETACH DELETE n",
+                Map.of("ids", idValues));
     }
 
     /**
@@ -296,7 +312,6 @@ public abstract class ReactiveRepository<T> {
             return Uni.createFrom().item(List.of());
         }
 
-        resetVisitor();
         String idProp = entityMapper.getNodeIdPropertyName();
         List<Map<String, Object>> propsList = new java.util.ArrayList<>();
 
@@ -315,30 +330,24 @@ public abstract class ReactiveRepository<T> {
                 .collect().asList();
     }
 
-    private Uni<T> createInternal(EntityWithRelations entity) {
-        return createInternal(null, entity);
-    }
-
     public Uni<T> update(T entity) {
-        resetVisitor();
         Object id = entityMapper.getNodeId(entity);
         EntityWithRelations data = entityMapper.toDb(entity);
 
-        return runWriteQuerySingle(null, "MATCH (n:" + label + " {id: $id}) SET n += $props RETURN n",
-                Map.of("id", id, "props", data.getProperties()))
+        return runWriteQuerySingle(null, "MATCH (n:" + label + " {" + idProperty() + ": $id}) SET n += $props RETURN n",
+                Map.of("id", convertId(id), "props", data.getProperties()))
                 .flatMap(updated -> persistRelationships(null, label, id, data.getRelationships(),
-                        data.getPersistableRelationshipKeys()).replaceWith(updated));
+                        data.getPersistableRelationshipKeys(), newVisitorContext()).replaceWith(updated));
     }
 
     public Uni<T> merge(T entity) {
-        resetVisitor();
         Object id = entityMapper.getNodeId(entity);
         EntityWithRelations data = entityMapper.toDb(entity);
 
-        return runWriteQuerySingle(null, "MERGE (n:" + label + " {id: $id}) SET n += $props RETURN n",
-                Map.of("id", id, "props", data.getProperties()))
+        return runWriteQuerySingle(null, "MERGE (n:" + label + " {" + idProperty() + ": $id}) SET n += $props RETURN n",
+                Map.of("id", convertId(id), "props", data.getProperties()))
                 .flatMap(merged -> persistRelationships(null, label, id, data.getRelationships(),
-                        data.getPersistableRelationshipKeys()).replaceWith(merged));
+                        data.getPersistableRelationshipKeys(), newVisitorContext()).replaceWith(merged));
     }
 
     public Uni<Void> delete(T entity) {
@@ -346,13 +355,13 @@ public abstract class ReactiveRepository<T> {
     }
 
     public Uni<Void> deleteById(Object id) {
-        resetVisitor();
-        return runWriteQueryVoid(null, "MATCH (n:" + label + " {id: $id}) DETACH DELETE n", Map.of("id", id));
+        return runWriteQueryVoid(null, "MATCH (n:" + label + " {" + idProperty() + ": $id}) DETACH DELETE n",
+                Map.of("id", convertId(id)));
     }
 
     public Uni<Boolean> existsById(Object id) {
-        return runScalarReadQuery(null, "MATCH (n:" + label + " {id: $id}) RETURN count(n) > 0 AS exists",
-                Map.of("id", id), r -> r.get("exists").asBoolean());
+        return runScalarReadQuery(null, "MATCH (n:" + label + " {" + idProperty() + ": $id}) RETURN count(n) > 0 AS exists",
+                Map.of("id", convertId(id)), r -> r.get("exists").asBoolean());
     }
 
     public Uni<Boolean> exists(T entity) {
@@ -360,13 +369,11 @@ public abstract class ReactiveRepository<T> {
     }
 
     public Multi<T> query(String cypher) {
-        resetVisitor();
         return runReadQuery(null, cypher, Map.of())
                 .onItem().transformToUniAndMerge(this::loadRelations);
     }
 
     public Multi<T> query(String cypher, Map<String, Object> params) {
-        resetVisitor();
         return runReadQuery(null, cypher, params)
                 .onItem().transformToUniAndMerge(this::loadRelations);
     }
@@ -376,7 +383,6 @@ public abstract class ReactiveRepository<T> {
     }
 
     public Uni<T> querySingle(String cypher, Map<String, Object> params) {
-        resetVisitor();
         return runReadQuerySingle(null, cypher, params)
                 .flatMap(this::loadRelations);
     }
@@ -386,7 +392,6 @@ public abstract class ReactiveRepository<T> {
     }
 
     public Uni<Optional<T>> querySingleOptional(String cypher, Map<String, Object> params) {
-        resetVisitor();
         return runReadQuerySingle(null, cypher, params)
                 .flatMap(this::loadRelations)
                 .map(Optional::ofNullable)
@@ -398,7 +403,6 @@ public abstract class ReactiveRepository<T> {
     }
 
     public Multi<T> query(String cypher, Map<String, Object> parameters, Pageable pageable, Sortable sortable) {
-        resetVisitor();
         String sortClause = (sortable != null) ? sortable.toCypher("n") : "";
         String pagedCypher = String.format("%s %s SKIP $skip LIMIT $limit", cypher, sortClause);
         Map<String, Object> params = new HashMap<>(parameters);
@@ -414,7 +418,6 @@ public abstract class ReactiveRepository<T> {
 
     public Uni<Paged<T>> queryPaged(String baseCypher, Filter filter, Map<String, Object> parameters,
             Pageable pageable, Sortable sortable) {
-        resetVisitor();
         Filter.CypherFragment frag = (filter != null) ? filter.toCypher("n") : new Filter.CypherFragment("", Map.of());
         String sortClause = (sortable != null) ? sortable.toCypher("n") : "";
 
@@ -443,7 +446,6 @@ public abstract class ReactiveRepository<T> {
     }
 
     public Uni<Paged<T>> queryPaged(String baseCypher, Map<String, Object> parameters, Pageable pageable, Sortable sortable) {
-        resetVisitor();
         String sortClause = (sortable != null) ? sortable.toCypher("n") : "";
         Map<String, Object> allParams = new HashMap<>(parameters);
         allParams.put("skip", pageable.page() * pageable.size());
@@ -508,48 +510,44 @@ public abstract class ReactiveRepository<T> {
     // ----------------------------------------------------------
 
     public Uni<T> findById(ReactiveTxContext ctx, Object id) {
-        resetVisitor();
-        return runReadQuerySingle(ctx, "MATCH (n:" + label + " {id: $id}) RETURN n", Map.of("id", id))
+        return runReadQuerySingle(ctx, "MATCH (n:" + label + " {" + idProperty() + ": $id}) RETURN n",
+                Map.of("id", convertId(id)))
                 .flatMap(e -> loadRelations(ctx, e));
     }
 
     public Multi<T> findAll(ReactiveTxContext ctx) {
-        resetVisitor();
         return runReadQuery(ctx, "MATCH (n:" + label + ") RETURN n", Map.of())
                 .onItem().transformToUniAndMerge(e -> loadRelations(ctx, e));
     }
 
     public Uni<T> create(ReactiveTxContext ctx, T entity) {
-        resetVisitor();
         EntityWithRelations data = entityMapper.toDb(entity);
         Object id = entityMapper.getNodeId(entity);
 
         return runWriteQuerySingle(ctx, "CREATE (n:" + label + " $props) RETURN n",
                 Map.of("props", data.getProperties()))
                 .flatMap(saved -> persistRelationships(ctx, label, id, data.getRelationships(),
-                        data.getPersistableRelationshipKeys()).replaceWith(saved));
+                        data.getPersistableRelationshipKeys(), newVisitorContext()).replaceWith(saved));
     }
 
     public Uni<T> update(ReactiveTxContext ctx, T entity) {
-        resetVisitor();
         Object id = entityMapper.getNodeId(entity);
         EntityWithRelations data = entityMapper.toDb(entity);
 
-        return runWriteQuerySingle(ctx, "MATCH (n:" + label + " {id: $id}) SET n += $props RETURN n",
-                Map.of("id", id, "props", data.getProperties()))
+        return runWriteQuerySingle(ctx, "MATCH (n:" + label + " {" + idProperty() + ": $id}) SET n += $props RETURN n",
+                Map.of("id", convertId(id), "props", data.getProperties()))
                 .flatMap(updated -> persistRelationships(ctx, label, id, data.getRelationships(),
-                        data.getPersistableRelationshipKeys()).replaceWith(updated));
+                        data.getPersistableRelationshipKeys(), newVisitorContext()).replaceWith(updated));
     }
 
     public Uni<T> merge(ReactiveTxContext ctx, T entity) {
-        resetVisitor();
         Object id = entityMapper.getNodeId(entity);
         EntityWithRelations data = entityMapper.toDb(entity);
 
-        return runWriteQuerySingle(ctx, "MERGE (n:" + label + " {id: $id}) SET n += $props RETURN n",
-                Map.of("id", id, "props", data.getProperties()))
+        return runWriteQuerySingle(ctx, "MERGE (n:" + label + " {" + idProperty() + ": $id}) SET n += $props RETURN n",
+                Map.of("id", convertId(id), "props", data.getProperties()))
                 .flatMap(merged -> persistRelationships(ctx, label, id, data.getRelationships(),
-                        data.getPersistableRelationshipKeys()).replaceWith(merged));
+                        data.getPersistableRelationshipKeys(), newVisitorContext()).replaceWith(merged));
     }
 
     public Uni<Void> delete(ReactiveTxContext ctx, T entity) {
@@ -557,29 +555,26 @@ public abstract class ReactiveRepository<T> {
     }
 
     public Uni<Void> deleteById(ReactiveTxContext ctx, Object id) {
-        resetVisitor();
-        return runWriteQueryVoid(ctx, "MATCH (n:" + label + " {id: $id}) DETACH DELETE n", Map.of("id", convertIdToString(id)));
+        return runWriteQueryVoid(ctx, "MATCH (n:" + label + " {" + idProperty() + ": $id}) DETACH DELETE n",
+                Map.of("id", convertId(id)));
     }
 
     public Uni<Boolean> existsById(ReactiveTxContext ctx, Object id) {
-        return runScalarReadQuery(ctx, "MATCH (n:" + label + " {id: $id}) RETURN count(n) > 0 AS exists",
-                Map.of("id", convertIdToString(id)), r -> r.get("exists").asBoolean());
+        return runScalarReadQuery(ctx, "MATCH (n:" + label + " {" + idProperty() + ": $id}) RETURN count(n) > 0 AS exists",
+                Map.of("id", convertId(id)), r -> r.get("exists").asBoolean());
     }
 
     public Multi<T> query(ReactiveTxContext ctx, String cypher, Map<String, Object> params) {
-        resetVisitor();
         return runReadQuery(ctx, cypher, params)
                 .onItem().transformToUniAndMerge(e -> loadRelations(ctx, e));
     }
 
     public Uni<T> querySingle(ReactiveTxContext ctx, String cypher, Map<String, Object> params) {
-        resetVisitor();
         return runReadQuerySingle(ctx, cypher, params)
                 .flatMap(e -> loadRelations(ctx, e));
     }
 
     public Uni<T> executeReturning(ReactiveTxContext ctx, String cypher, Map<String, Object> params) {
-        resetVisitor();
         return runWriteQuerySingle(ctx, cypher, params)
                 .flatMap(e -> loadRelations(ctx, e));
     }
@@ -597,7 +592,7 @@ public abstract class ReactiveRepository<T> {
     // Relations
     // ----------------------------------------------------------
 
-    protected Uni<T> loadRelations(T entity, int currentDepth) {
+    protected Uni<T> loadRelations(T entity, int currentDepth, ReactiveRelationVisitor.VisitorContext visitorContext) {
         if (entity == null || relationLoader == null || relationVisitor == null) {
             return Uni.createFrom().item(entity);
         }
@@ -612,8 +607,11 @@ public abstract class ReactiveRepository<T> {
                 .invoke(e -> entityMapper.applyPostLoadConverters(e));
     }
 
+    /**
+     * Loads the relations of a root entity with its own, fresh traversal context.
+     */
     protected Uni<T> loadRelations(T entity) {
-        return loadRelations(entity, 0);
+        return loadRelations(entity, 0, newVisitorContext());
     }
 
     // Overload for transactional flow: no change in traversal, just returning same Uni
@@ -621,34 +619,16 @@ public abstract class ReactiveRepository<T> {
         return loadRelations(entity);
     }
 
-    @SuppressWarnings("unchecked")
-    private Uni<Object> loadRelationsForAnyEntity(Object entity, int currentDepth) {
-        if (entity == null) {
-            return Uni.createFrom().nullItem();
-        }
-        if (relationVisitor == null) {
-            return Uni.createFrom().item(entity);
-        }
-
-        return relationVisitor.shouldVisit(entity, currentDepth, visitorContext)
-                .flatMap(shouldVisit -> {
-                    if (!shouldVisit) {
-                        return Uni.createFrom().item(entity);
-                    }
-                    return relationVisitor.markVisited(entity, visitorContext)
-                            .flatMap(ignore -> {
-                                Class<?> entityClass = entity.getClass();
-                                ReactiveRepository<Object> repo = (ReactiveRepository<Object>) reactiveRegistry
-                                        .getReactiveRepository(entityClass);
-                                if (repo != null && repo.getRelationLoader() != null) {
-                                    repo.setVisitorContext(visitorContext); // share context
-                                    ReactiveRelationLoader<Object> loader = (ReactiveRelationLoader<Object>) repo
-                                            .getRelationLoader();
-                                    return loader.loadRelations(entity, currentDepth, visitorContext);
-                                }
-                                return Uni.createFrom().item(entity);
-                            });
-                });
+    /**
+     * Runs a read query and maps the returned nodes <em>without</em> loading their relationships. Used by
+     * the generated relation loaders, which drive the traversal (depth limit, cycle detection) themselves.
+     *
+     * @param cypher the query; must return the nodes as its first column
+     * @param params the query parameters
+     * @return the mapped entities, relationships not loaded
+     */
+    public Multi<T> queryWithoutRelations(String cypher, Map<String, Object> params) {
+        return runReadQuery(null, cypher, params);
     }
 
     // ----------------------------------------------------------
@@ -760,7 +740,8 @@ public abstract class ReactiveRepository<T> {
     // ----------------------------------------------------------
 
     private Uni<Void> persistRelationships(ReactiveTxContext ctx, String sourceLabel, Object fromId,
-            List<RelationshipData> relationships, Set<String> declaredKeys) {
+            List<RelationshipData> relationships, Set<String> declaredKeys,
+            ReactiveRelationVisitor.VisitorContext visitorContext) {
         final List<RelationshipData> rels = (relationships != null) ? relationships : List.of();
         final Set<String> relationshipTypes = (declaredKeys != null) ? declaredKeys : Set.of();
 
@@ -795,23 +776,27 @@ public abstract class ReactiveRepository<T> {
 
                                 String deleteQuery = switch (direction) {
                                     case "OUTGOING" ->
-                                        "MATCH (n:" + sourceLabel + " {id: $id})-[r:" + relType + "]->(:" + targetLabel
+                                        "MATCH (n:" + sourceLabel + " {" + idProperty() + ": $id})-[r:" + relType + "]->(:"
+                                                + targetLabel
                                                 + ") DELETE r";
                                     case "INCOMING" ->
-                                        "MATCH (n:" + sourceLabel + " {id: $id})<-[r:" + relType + "]-(:" + targetLabel
+                                        "MATCH (n:" + sourceLabel + " {" + idProperty() + ": $id})<-[r:" + relType + "]-(:"
+                                                + targetLabel
                                                 + ") DELETE r";
                                     case "UNDIRECTED" ->
-                                        "MATCH (n:" + sourceLabel + " {id: $id})-[r:" + relType + "]-(:" + targetLabel
+                                        "MATCH (n:" + sourceLabel + " {" + idProperty() + ": $id})-[r:" + relType + "]-(:"
+                                                + targetLabel
                                                 + ") DELETE r";
                                     case "BOTH" ->
                                         // For BOTH direction, delete both outgoing and incoming relationships
-                                        "MATCH (n:" + sourceLabel + " {id: $id})-[r:" + relType + "]-(:" + targetLabel
+                                        "MATCH (n:" + sourceLabel + " {" + idProperty() + ": $id})-[r:" + relType + "]-(:"
+                                                + targetLabel
                                                 + ") DELETE r";
                                     default -> null;
                                 };
 
                                 if (deleteQuery != null) {
-                                    return runWriteQueryVoid(ctx, deleteQuery, Map.of("id", convertIdToString(fromId)));
+                                    return runWriteQueryVoid(ctx, deleteQuery, Map.of("id", convertId(fromId)));
                                 } else {
                                     return Uni.createFrom().voidItem();
                                 }
@@ -836,8 +821,6 @@ public abstract class ReactiveRepository<T> {
                                             return Uni.createFrom().voidItem();
                                         }
 
-                                        targetRepo.setVisitorContext(visitorContext); // share visitor context
-
                                         String idPropertyName = targetRepo.getEntityMapper().getNodeIdPropertyName();
                                         Object targetEntityId = target.getProperties().get(idPropertyName);
 
@@ -846,7 +829,7 @@ public abstract class ReactiveRepository<T> {
                                                     .wasPersisted(targetRepo.label, targetEntityId, visitorContext)
                                                     .flatMap(wasPersisted -> {
                                                         if (!wasPersisted) {
-                                                            return targetRepo.createInternal(ctx, target)
+                                                            return targetRepo.createInternal(ctx, target, visitorContext)
                                                                     .invoke(saved -> {
                                                                         Object id = targetRepo.getEntityMapper()
                                                                                 .getNodeId(saved);
@@ -860,7 +843,7 @@ public abstract class ReactiveRepository<T> {
                                                         }
                                                     });
                                         } else {
-                                            return targetRepo.createInternal(ctx, target)
+                                            return targetRepo.createInternal(ctx, target, visitorContext)
                                                     .invoke(saved -> {
                                                         Object id = targetRepo.getEntityMapper().getNodeId(saved);
                                                         rel.setTargetId(id);
@@ -890,26 +873,31 @@ public abstract class ReactiveRepository<T> {
                                                 }
 
                                                 String targetLabel = targetRepo.label;
+                                                String sourceIdProperty = idProperty();
+                                                String targetIdProperty = targetRepo.idProperty();
 
                                                 Map<String, Object> params = Map.of(
-                                                        "from", fromId.toString(),
-                                                        "to", toId.toString());
+                                                        "from", convertId(fromId),
+                                                        "to", convertId(toId));
 
                                                 // Relationship type is concatenated into the query.
                                                 CypherIdentifier.requireValidIdentifier(rel.getType());
 
                                                 String query = switch (rel.getDirection()) {
                                                     case OUTGOING ->
-                                                        "MATCH (a:" + sourceLabel + " {id: $from}), " +
-                                                                "      (b:" + targetLabel + " {id: $to}) " +
+                                                        "MATCH (a:" + sourceLabel + " {" + sourceIdProperty + ": $from}), " +
+                                                                "      (b:" + targetLabel + " {" + targetIdProperty + ": $to}) "
+                                                                +
                                                                 "MERGE (a)-[:" + rel.getType() + "]->(b)";
                                                     case INCOMING ->
-                                                        "MATCH (a:" + sourceLabel + " {id: $from}), " +
-                                                                "      (b:" + targetLabel + " {id: $to}) " +
+                                                        "MATCH (a:" + sourceLabel + " {" + sourceIdProperty + ": $from}), " +
+                                                                "      (b:" + targetLabel + " {" + targetIdProperty + ": $to}) "
+                                                                +
                                                                 "MERGE (a)<-[:" + rel.getType() + "]-(b)";
                                                     case UNDIRECTED ->
-                                                        "MATCH (a:" + sourceLabel + " {id: $from}), " +
-                                                                "      (b:" + targetLabel + " {id: $to}) " +
+                                                        "MATCH (a:" + sourceLabel + " {" + sourceIdProperty + ": $from}), " +
+                                                                "      (b:" + targetLabel + " {" + targetIdProperty + ": $to}) "
+                                                                +
                                                                 "MERGE (a)-[:" + rel.getType() + "]-(b)";
                                                     case BOTH ->
                                                         throw new UnsupportedOperationException(
@@ -926,8 +914,8 @@ public abstract class ReactiveRepository<T> {
                 });
     }
 
-    private Uni<T> createInternal(ReactiveTxContext ctx, EntityWithRelations entity) {
-        resetVisitor();
+    private Uni<T> createInternal(ReactiveTxContext ctx, EntityWithRelations entity,
+            ReactiveRelationVisitor.VisitorContext visitorContext) {
 
         String idProp = entityMapper.getNodeIdPropertyName();
         String cypher = "MERGE (n:" + label + " {" + idProp + ": $props." + idProp + "}) " +
@@ -938,7 +926,8 @@ public abstract class ReactiveRepository<T> {
                         label,
                         entityMapper.getNodeId(saved),
                         entity.getRelationships(),
-                        entity.getPersistableRelationshipKeys())
+                        entity.getPersistableRelationshipKeys(),
+                        visitorContext)
                         .replaceWith(saved));
     }
 

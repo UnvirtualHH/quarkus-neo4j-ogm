@@ -16,7 +16,6 @@ import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.NodeEntity;
 
 @AutoService(Processor.class)
 @SupportedAnnotationTypes("de.prgrm.quarkus.neo4j.ogm.runtime.mapping.NodeEntity")
-@SupportedSourceVersion(SourceVersion.RELEASE_25)
 public class EntityMapperProcessor extends AbstractProcessor {
 
     private MapperGenerator mapperGenerator;
@@ -25,6 +24,15 @@ public class EntityMapperProcessor extends AbstractProcessor {
     private final RelationLoaderGenerator relationLoaderGenerator = new RelationLoaderGenerator();
 
     private final Set<String> generatedClasses = new HashSet<>();
+
+    /**
+     * Supports whatever source level the compiling JDK supports, so the processor works on Java 21
+     * and on newer JDKs without a "supported source version" warning.
+     */
+    @Override
+    public SourceVersion getSupportedSourceVersion() {
+        return SourceVersion.latestSupported();
+    }
 
     @Override
     public boolean process(Set<? extends TypeElement> annotations, RoundEnvironment roundEnv) {

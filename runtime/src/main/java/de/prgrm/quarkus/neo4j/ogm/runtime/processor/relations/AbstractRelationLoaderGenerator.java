@@ -1,10 +1,14 @@
 package de.prgrm.quarkus.neo4j.ogm.runtime.processor.relations;
 
+import javax.annotation.processing.ProcessingEnvironment;
 import javax.lang.model.element.TypeElement;
 import javax.lang.model.element.VariableElement;
+import javax.lang.model.util.ElementFilter;
 
 import de.prgrm.quarkus.neo4j.ogm.runtime.enums.Direction;
 import de.prgrm.quarkus.neo4j.ogm.runtime.enums.RelationshipMode;
+import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.NodeEntity;
+import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.NodeId;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.Relationship;
 
 abstract class AbstractRelationLoaderGenerator {
@@ -14,11 +18,53 @@ abstract class AbstractRelationLoaderGenerator {
                 || rel.mode() == RelationshipMode.FETCH_AND_PERSIST;
     }
 
-    protected String buildQuery(String sourceLabel, Direction direction, String relationType, String targetLabel) {
+    /**
+     * Builds the query that fetches the targets of one relationship. The source node is matched by its
+     * {@code @NodeId} property, the target by its resolved label.
+     */
+    protected String buildQuery(String sourceLabel, String sourceIdProperty, Direction direction, String relationType,
+            String targetLabel) {
         String left = direction == Direction.INCOMING ? "<-" : "-";
         String right = direction == Direction.OUTGOING ? "->" : "-";
-        return String.format("MATCH (n:%s {id: $id})%s[:%s]%s(m:%s) RETURN m as node",
-                sourceLabel, left, relationType, right, targetLabel);
+        return String.format("MATCH (n:%s {%s: $id})%s[:%s]%s(m:%s) RETURN m AS node",
+                sourceLabel, sourceIdProperty, left, relationType, right, targetLabel);
+    }
+
+    /**
+     * Resolves the Neo4j label of an entity type: the {@code @NodeEntity(label = ...)} value if present,
+     * otherwise the simple class name.
+     */
+    protected String resolveLabel(TypeElement type) {
+        NodeEntity nodeEntity = type.getAnnotation(NodeEntity.class);
+        if (nodeEntity != null && !nodeEntity.label().isEmpty()) {
+            return nodeEntity.label();
+        }
+        return type.getSimpleName().toString();
+    }
+
+    /**
+     * Resolves the label for a fully qualified type name, falling back to the simple name when the type
+     * cannot be resolved.
+     */
+    protected String resolveLabel(String qualifiedType, ProcessingEnvironment env) {
+        TypeElement te = env.getElementUtils().getTypeElement(qualifiedType);
+        if (te != null) {
+            return resolveLabel(te);
+        }
+        int lastDot = qualifiedType.lastIndexOf('.');
+        return (lastDot >= 0) ? qualifiedType.substring(lastDot + 1) : qualifiedType;
+    }
+
+    /**
+     * Resolves the property name of the {@code @NodeId} field (the field name), defaulting to {@code id}.
+     */
+    protected String resolveIdProperty(TypeElement type) {
+        for (VariableElement field : ElementFilter.fieldsIn(type.getEnclosedElements())) {
+            if (field.getAnnotation(NodeId.class) != null) {
+                return field.getSimpleName().toString();
+            }
+        }
+        return "id";
     }
 
     protected String resolveSetterName(VariableElement field) {
