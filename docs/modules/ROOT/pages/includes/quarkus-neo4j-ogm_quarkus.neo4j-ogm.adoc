@@ -1,0 +1,36 @@
+[.configuration-legend]
+icon:lock[title=Fixed at build time] Configuration property fixed at build time - All other configuration properties are overridable at runtime
+[.configuration-reference.searchable, cols="80,.^10,.^10"]
+|===
+
+h|[.header-title]##Configuration property##
+h|Type
+h|Default
+
+a| [[quarkus-neo4j-ogm_quarkus-neo4j-ogm-create-id-constraints]] [.property-path]##link:#quarkus-neo4j-ogm_quarkus-neo4j-ogm-create-id-constraints[`+++quarkus.neo4j-ogm.create-id-constraints+++`]##
+ifdef::add-copy-button-to-config-props[]
+config_property_copy_button:+++quarkus.neo4j-ogm.create-id-constraints+++[]
+endif::add-copy-button-to-config-props[]
+
+
+[.description]
+--
+Whether to create a unique constraint on the `@NodeId` property of every `@NodeEntity` at startup (`CREATE CONSTRAINT ... IF NOT EXISTS`).
+
+The constraint guarantees that two nodes with the same label never share an id, also when they are created concurrently, and its backing index makes every lookup by id (find, update, delete, relationship loading) an index seek instead of a label scan.
+
+Existing constraints are left as they are. Startup fails if a constraint cannot be created, e.g. because the database already contains duplicate ids or the user lacks the privilege to change the schema.
+
+
+ifdef::add-copy-button-to-env-var[]
+Environment variable: env_var_with_copy_button:+++QUARKUS_NEO4J_OGM_CREATE_ID_CONSTRAINTS+++[]
+endif::add-copy-button-to-env-var[]
+ifndef::add-copy-button-to-env-var[]
+Environment variable: `+++QUARKUS_NEO4J_OGM_CREATE_ID_CONSTRAINTS+++`
+endif::add-copy-button-to-env-var[]
+--
+|boolean
+|`+++false+++`
+
+|===
+

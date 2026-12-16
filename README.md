@@ -78,6 +78,25 @@ quarkus.neo4j.pool.max-connection-pool-size=50
 quarkus.neo4j.pool.connection-acquisition-timeout=60s
 ```
 
+#### Unique constraints on entity ids
+
+```properties
+quarkus.neo4j-ogm.create-id-constraints=true
+```
+
+When enabled, the extension creates a unique constraint on the `@NodeId` property of every `@NodeEntity`
+at startup (`CREATE CONSTRAINT <Label>_<id>_unique IF NOT EXISTS FOR (n:<Label>) REQUIRE n.<id> IS UNIQUE`),
+before application startup observers run. The constraint:
+
+- rejects a second node with the same label and id, also when both are created concurrently;
+- comes with an index, so every lookup by id (find, update, delete, relationship loading) is an index seek
+  instead of a scan over all nodes of the label.
+
+Existing constraints are left untouched. Startup fails with a clear message if a constraint cannot be
+created, typically because the database already contains duplicate ids or the database user may not change
+the schema. The option is off by default; in production you may prefer to create the constraints with your
+schema migration tool.
+
 ## Usage Examples
 
 ### Defining Entities
@@ -550,7 +569,8 @@ Annotation Processor
 2. **Batch Operations**: Use `saveAll()` for multiple entities
 3. **Lazy Loading**: Set `mode = FETCH_ONLY` on relationships you don't always need
 4. **Custom Queries**: Write optimized Cypher for complex scenarios
-5. **Native Images**: Deploy as GraalVM native image for best startup time
+5. **Id Constraints**: Enable `quarkus.neo4j-ogm.create-id-constraints` (or create the constraints yourself) so lookups by id use an index
+6. **Native Images**: Deploy as GraalVM native image for best startup time
 
 ## Troubleshooting
 

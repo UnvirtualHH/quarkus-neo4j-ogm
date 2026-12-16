@@ -5,6 +5,7 @@ import de.prgrm.quarkus.neo4j.ogm.runtime.repository.ReactiveRelationVisitor;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.ReactiveRepositoryRegistry;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.RelationVisitor;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.RepositoryRegistry;
+import de.prgrm.quarkus.neo4j.ogm.runtime.schema.IdConstraintInitializer;
 import de.prgrm.quarkus.neo4j.ogm.runtime.tx.ReactiveTransactionManager;
 import de.prgrm.quarkus.neo4j.ogm.runtime.tx.TransactionManager;
 import io.quarkus.arc.deployment.AdditionalBeanBuildItem;
@@ -39,6 +40,7 @@ class Neo4jOgmProcessor {
         additionalBeans.produce(AdditionalBeanBuildItem.unremovableOf(TransactionManager.class));
         additionalBeans.produce(AdditionalBeanBuildItem.unremovableOf(ReactiveTransactionManager.class));
         additionalBeans.produce(AdditionalBeanBuildItem.unremovableOf(EntityMapperRegistry.class));
+        additionalBeans.produce(AdditionalBeanBuildItem.unremovableOf(IdConstraintInitializer.class));
         additionalBeans.produce(AdditionalBeanBuildItem.unremovableOf(RepositoryRegistry.class));
         additionalBeans.produce(AdditionalBeanBuildItem.unremovableOf(ReactiveRepositoryRegistry.class));
     }
