@@ -187,8 +187,7 @@ public abstract class Repository<T> {
 
                 Record rec = result.next();
                 T entity = entityMapper.map(rec, resolveAlias(rec));
-                loadRelations(entity, 0);
-                entityMapper.applyPostLoadConverters(entity);
+                loadRelations(List.of(entity), tx);
                 return entity;
             });
         } finally {
@@ -209,8 +208,7 @@ public abstract class Repository<T> {
 
                 Record rec = result.next();
                 T entity = entityMapper.map(rec, resolveAlias(rec));
-                loadRelations(entity, 0);
-                entityMapper.applyPostLoadConverters(entity);
+                loadRelations(List.of(entity), tx);
                 return Optional.of(entity);
             });
         } finally {
@@ -226,10 +224,7 @@ public abstract class Repository<T> {
                     String alias = resolveAlias(rec);
                     return entityMapper.map(rec, alias);
                 });
-                entities.forEach(e -> {
-                    loadRelations(e, 0);
-                    entityMapper.applyPostLoadConverters(e);
-                });
+                loadRelations(entities, tx);
                 return entities;
             });
         } finally {
@@ -249,10 +244,7 @@ public abstract class Repository<T> {
                     String alias = resolveAlias(rec);
                     return entityMapper.map(rec, alias);
                 });
-                entities.forEach(e -> {
-                    loadRelations(e, 0);
-                    entityMapper.applyPostLoadConverters(e);
-                });
+                loadRelations(entities, tx);
                 return entities;
             });
         } finally {
@@ -280,10 +272,7 @@ public abstract class Repository<T> {
                     String alias = resolveAlias(rec);
                     return entityMapper.map(rec, alias);
                 });
-                entities.forEach(e -> {
-                    loadRelations(e, 0);
-                    entityMapper.applyPostLoadConverters(e);
-                });
+                loadRelations(entities, tx);
 
                 return new Paged<>(entities, total, pageable.page(), pageable.size());
             });
@@ -618,10 +607,7 @@ public abstract class Repository<T> {
                             String alias = resolveAlias(rec);
                             return entityMapper.map(rec, alias);
                         });
-                results.forEach(e -> {
-                    loadRelations(e, 0);
-                    entityMapper.applyPostLoadConverters(e);
-                });
+                loadRelations(results, tx);
                 return results;
             });
         } finally {
@@ -632,8 +618,7 @@ public abstract class Repository<T> {
 
     /**
      * Runs a read query and maps the returned nodes <em>without</em> loading their relationships and
-     * without touching the traversal state. Used by the generated relation loaders, which drive the
-     * traversal (depth limit, cycle detection) themselves.
+     * without touching the traversal state.
      *
      * @param cypher the query; must return the nodes as its first column
      * @param parameters the query parameters
@@ -657,10 +642,7 @@ public abstract class Repository<T> {
                     String alias = resolveAlias(rec);
                     return entityMapper.map(rec, alias);
                 });
-                entities.forEach(e -> {
-                    loadRelations(e, 0);
-                    entityMapper.applyPostLoadConverters(e);
-                });
+                loadRelations(entities, tx);
                 return entities;
             });
         } finally {
@@ -698,10 +680,7 @@ public abstract class Repository<T> {
                     String alias = resolveAlias(rec);
                     return entityMapper.map(rec, alias);
                 });
-                entities.forEach(e -> {
-                    loadRelations(e, 0);
-                    entityMapper.applyPostLoadConverters(e);
-                });
+                loadRelations(entities, tx);
 
                 return new Paged<>(entities, total, pageable.page(), pageable.size());
             });
@@ -731,10 +710,7 @@ public abstract class Repository<T> {
                     String alias = resolveAlias(rec);
                     return entityMapper.map(rec, alias);
                 });
-                entities.forEach(e -> {
-                    loadRelations(e, 0);
-                    entityMapper.applyPostLoadConverters(e);
-                });
+                loadRelations(entities, tx);
 
                 return new Paged<>(entities, total, pageable.page(), pageable.size());
             });
@@ -757,8 +733,7 @@ public abstract class Repository<T> {
                 Record rec = result.next();
                 String alias = resolveAlias(rec);
                 T entity = entityMapper.map(rec, alias);
-                loadRelations(entity, 0);
-                entityMapper.applyPostLoadConverters(entity);
+                loadRelations(List.of(entity), tx);
                 return entity;
             });
         } finally {
@@ -780,8 +755,7 @@ public abstract class Repository<T> {
                 Record rec = result.next();
                 String alias = resolveAlias(rec);
                 T entity = entityMapper.map(rec, alias);
-                loadRelations(entity, 0);
-                entityMapper.applyPostLoadConverters(entity);
+                loadRelations(List.of(entity), tx);
                 return Optional.of(entity);
             });
         } finally {
@@ -803,8 +777,7 @@ public abstract class Repository<T> {
                 Record rec = result.next();
                 String alias = resolveAlias(rec);
                 T entity = entityMapper.map(rec, alias);
-                loadRelations(entity, 0);
-                entityMapper.applyPostLoadConverters(entity);
+                loadRelations(List.of(entity), tx);
                 return entity;
             });
         } finally {
@@ -821,10 +794,7 @@ public abstract class Repository<T> {
                     String alias = resolveAlias(rec);
                     return entityMapper.map(rec, alias);
                 });
-                entities.forEach(e -> {
-                    loadRelations(e, 0);
-                    entityMapper.applyPostLoadConverters(e);
-                });
+                loadRelations(entities, tx);
                 return entities;
             });
         } finally {
@@ -867,27 +837,39 @@ public abstract class Repository<T> {
 
     // ========================= Relation Loading mit CDI Visitor =========================
 
-    protected void loadRelations(T entity, int depth) {
-        if (entity == null || relationLoader == null || relationVisitor == null)
+    /**
+     * Loads the relationships of the given root entities in batches (one query per relationship field
+     * and traversal level) inside the given transaction, then applies the post-load converters.
+     */
+    protected void loadRelations(List<T> entities, QueryRunner runner) {
+        if (entities.isEmpty()) {
             return;
-        if (!relationVisitor.shouldVisit(entity, depth))
-            return;
-        relationLoader.loadRelations(entity, depth);
+        }
+        if (relationLoader != null && relationVisitor != null) {
+            relationLoader.loadRelations(entities, 0, runner);
+        }
+        for (T entity : entities) {
+            entityMapper.applyPostLoadConverters(entity);
+        }
     }
 
-    @SuppressWarnings("unchecked")
-    protected void loadRelationsForAnyEntity(Object entity, int currentDepth) {
-        if (entity == null)
-            return;
-        if (!relationVisitor.shouldVisit(entity, currentDepth))
-            return;
-
-        Class<?> entityClass = entity.getClass();
-        Repository<Object> repository = (Repository<Object>) registry.getRepository(entityClass);
-
-        if (repository != null && repository.getRelationLoader() != null) {
-            repository.getRelationLoader().loadRelations(entity, currentDepth);
+    /**
+     * Runs a relationship query for a batch of source ids and groups the mapped targets by source id.
+     * Used by the generated relation loaders.
+     *
+     * @param runner the transaction to run in
+     * @param cypher the query; takes {@code $ids} and returns {@code __src} (source id) and {@code node}
+     * @param sourceIds the ids of the source entities
+     * @return the related entities per source id key (see {@link RelationBatch#key(Object)})
+     */
+    public Map<Object, List<T>> queryRelated(QueryRunner runner, String cypher, List<Object> sourceIds) {
+        Map<Object, List<T>> related = new HashMap<>();
+        for (List<Object> chunk : RelationBatch.chunks(sourceIds)) {
+            runner.run(cypher, Values.parameters("ids", chunk)).forEachRemaining(rec -> related
+                    .computeIfAbsent(RelationBatch.key(rec.get("__src").asObject()), k -> new ArrayList<>())
+                    .add(entityMapper.map(rec, "node")));
         }
+        return related;
     }
 
     protected void resetVisitor() {

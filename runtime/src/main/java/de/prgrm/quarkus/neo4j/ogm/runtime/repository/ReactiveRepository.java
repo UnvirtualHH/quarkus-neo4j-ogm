@@ -37,6 +37,11 @@ public abstract class ReactiveRepository<T> {
 
     private static final Logger LOG = Logger.getLogger(ReactiveRepository.class);
 
+    /**
+     * Number of root entities whose relationships are loaded together.
+     */
+    private static final int ROOT_BATCH_SIZE = 500;
+
     protected final Driver driver;
     protected final String label;
     protected final EntityMapper<T> entityMapper;
@@ -175,7 +180,7 @@ public abstract class ReactiveRepository<T> {
 
     public Multi<T> findAll() {
         return runReadQuery(null, "MATCH (n:" + label + ") RETURN n", Map.of())
-                .onItem().transformToUniAndMerge(this::loadRelations);
+                .plug(this::withRelations);
     }
 
     public Multi<T> findAll(Pageable pageable, Sortable sortable) {
@@ -185,7 +190,7 @@ public abstract class ReactiveRepository<T> {
                 "skip", pageable.page() * pageable.size(),
                 "limit", pageable.size());
         return runReadQuery(null, cypher, params)
-                .onItem().transformToUniAndMerge(this::loadRelations);
+                .plug(this::withRelations);
     }
 
     public Uni<Paged<T>> findAllPaged(Pageable pageable, Sortable sortable) {
@@ -197,7 +202,7 @@ public abstract class ReactiveRepository<T> {
 
         Uni<Long> countUni = count();
         Uni<List<T>> contentUni = runReadQuery(null, cypher, params)
-                .onItem().transformToUniAndMerge(this::loadRelations)
+                .plug(this::withRelations)
                 .collect().asList();
 
         return Uni.combine().all().unis(contentUni, countUni)
@@ -221,7 +226,7 @@ public abstract class ReactiveRepository<T> {
     public Multi<T> executeQuery(String cypher, Map<String, Object> parameters) {
         return runQueryInternal(null, cypher, parameters, false)
                 .map(r -> entityMapper.map(r, resolveAlias(r)))
-                .onItem().transformToUniAndMerge(this::loadRelations);
+                .plug(this::withRelations);
     }
 
     public Uni<Long> count() {
@@ -370,12 +375,12 @@ public abstract class ReactiveRepository<T> {
 
     public Multi<T> query(String cypher) {
         return runReadQuery(null, cypher, Map.of())
-                .onItem().transformToUniAndMerge(this::loadRelations);
+                .plug(this::withRelations);
     }
 
     public Multi<T> query(String cypher, Map<String, Object> params) {
         return runReadQuery(null, cypher, params)
-                .onItem().transformToUniAndMerge(this::loadRelations);
+                .plug(this::withRelations);
     }
 
     public Uni<T> querySingle(String cypher) {
@@ -409,7 +414,7 @@ public abstract class ReactiveRepository<T> {
         params.put("skip", pageable.page() * pageable.size());
         params.put("limit", pageable.size());
         return runReadQuery(null, pagedCypher, params)
-                .onItem().transformToUniAndMerge(this::loadRelations);
+                .plug(this::withRelations);
     }
 
     public Uni<Paged<T>> queryPaged(String baseCypher, Filter filter, Pageable pageable, Sortable sortable) {
@@ -433,7 +438,7 @@ public abstract class ReactiveRepository<T> {
 
         Uni<Long> countUni = runScalarReadQuery(null, countCypher, allParams, r -> r.get("count").asLong());
         Uni<List<T>> contentUni = runReadQuery(null, pagedCypher, allParams)
-                .onItem().transformToUniAndMerge(this::loadRelations)
+                .plug(this::withRelations)
                 .collect().asList();
 
         return Uni.combine().all().unis(contentUni, countUni)
@@ -456,7 +461,7 @@ public abstract class ReactiveRepository<T> {
 
         Uni<Long> countUni = runScalarReadQuery(null, countCypher, parameters, r -> r.get("count").asLong());
         Uni<List<T>> contentUni = runReadQuery(null, pagedCypher, allParams)
-                .onItem().transformToUniAndMerge(this::loadRelations)
+                .plug(this::withRelations)
                 .collect().asList();
 
         return Uni.combine().all().unis(contentUni, countUni)
@@ -517,7 +522,7 @@ public abstract class ReactiveRepository<T> {
 
     public Multi<T> findAll(ReactiveTxContext ctx) {
         return runReadQuery(ctx, "MATCH (n:" + label + ") RETURN n", Map.of())
-                .onItem().transformToUniAndMerge(e -> loadRelations(ctx, e));
+                .plug(this::withRelations);
     }
 
     public Uni<T> create(ReactiveTxContext ctx, T entity) {
@@ -566,7 +571,7 @@ public abstract class ReactiveRepository<T> {
 
     public Multi<T> query(ReactiveTxContext ctx, String cypher, Map<String, Object> params) {
         return runReadQuery(ctx, cypher, params)
-                .onItem().transformToUniAndMerge(e -> loadRelations(ctx, e));
+                .plug(this::withRelations);
     }
 
     public Uni<T> querySingle(ReactiveTxContext ctx, String cypher, Map<String, Object> params) {
@@ -592,26 +597,54 @@ public abstract class ReactiveRepository<T> {
     // Relations
     // ----------------------------------------------------------
 
-    protected Uni<T> loadRelations(T entity, int currentDepth, ReactiveRelationVisitor.VisitorContext visitorContext) {
-        if (entity == null || relationLoader == null || relationVisitor == null) {
-            return Uni.createFrom().item(entity);
+    /**
+     * Loads the relationships of the given root entities in batches (one query per relationship field
+     * and traversal level) with a fresh traversal context, then applies the post-load converters.
+     */
+    protected Uni<List<T>> loadRelationsBatch(List<T> entities) {
+        if (entities.isEmpty()) {
+            return Uni.createFrom().item(entities);
         }
-
-        return relationVisitor.shouldVisit(entity, currentDepth, visitorContext)
-                .flatMap(shouldVisit -> {
-                    if (!shouldVisit) {
-                        return Uni.createFrom().item(entity);
-                    }
-                    return relationLoader.loadRelations(entity, currentDepth, visitorContext);
-                })
-                .invoke(e -> entityMapper.applyPostLoadConverters(e));
+        Uni<List<T>> loaded = (relationLoader != null && relationVisitor != null)
+                ? relationLoader.loadRelations(entities, 0, newVisitorContext())
+                : Uni.createFrom().item(entities);
+        return loaded.invoke(list -> list.forEach(entityMapper::applyPostLoadConverters));
     }
 
     /**
-     * Loads the relations of a root entity with its own, fresh traversal context.
+     * Loads the relationships of a single root entity.
      */
     protected Uni<T> loadRelations(T entity) {
-        return loadRelations(entity, 0, newVisitorContext());
+        if (entity == null) {
+            return Uni.createFrom().nullItem();
+        }
+        return loadRelationsBatch(List.of(entity)).replaceWith(entity);
+    }
+
+    /**
+     * Loads the relationships of a stream of root entities in batches of {@link #ROOT_BATCH_SIZE}, keeping
+     * the stream order and bounding memory for large results.
+     */
+    private Multi<T> withRelations(Multi<T> roots) {
+        return roots.group().intoLists().of(ROOT_BATCH_SIZE)
+                .onItem().transformToUniAndConcatenate(this::loadRelationsBatch)
+                .onItem().<T> disjoint();
+    }
+
+    /**
+     * Runs a relationship query for a batch of source ids and groups the mapped targets by source id.
+     * Used by the generated relation loaders.
+     *
+     * @param cypher the query; takes {@code $ids} and returns {@code __src} (source id) and {@code node}
+     * @param sourceIds the ids of the source entities
+     * @return the related entities per source id key (see {@link RelationBatch#key(Object)})
+     */
+    public Uni<Map<Object, List<T>>> queryRelated(String cypher, List<Object> sourceIds) {
+        return Multi.createFrom().iterable(RelationBatch.chunks(sourceIds))
+                .onItem().transformToMultiAndConcatenate(chunk -> runQueryInternal(null, cypher, Map.of("ids", chunk), true))
+                .collect().<Map<Object, List<T>>> in(HashMap::new, (related, rec) -> related
+                        .computeIfAbsent(RelationBatch.key(rec.get("__src").asObject()), k -> new java.util.ArrayList<>())
+                        .add(entityMapper.map(rec, "node")));
     }
 
     // Overload for transactional flow: no change in traversal, just returning same Uni
@@ -620,8 +653,7 @@ public abstract class ReactiveRepository<T> {
     }
 
     /**
-     * Runs a read query and maps the returned nodes <em>without</em> loading their relationships. Used by
-     * the generated relation loaders, which drive the traversal (depth limit, cycle detection) themselves.
+     * Runs a read query and maps the returned nodes <em>without</em> loading their relationships.
      *
      * @param cypher the query; must return the nodes as its first column
      * @param params the query parameters
@@ -692,7 +724,7 @@ public abstract class ReactiveRepository<T> {
         if (ctx != null) {
             var result = ctx.getTx().run(cypher, Values.value(params));
             return Multi.createFrom().publisher(result)
-                    .flatMap(ReactiveResult::records)
+                    .onItem().transformToMultiAndConcatenate(ReactiveResult::records)
                     .map(mapper)
                     .toUni()
                     .onFailure().transform(t -> new RepositoryException("Failed to execute scalar query", t));
@@ -703,7 +735,7 @@ public abstract class ReactiveRepository<T> {
                 session -> session.executeRead(tx -> {
                     var result = tx.run(cypher, Values.value(params));
                     return Multi.createFrom().publisher(result)
-                            .flatMap(ReactiveResult::records)
+                            .onItem().transformToMultiAndConcatenate(ReactiveResult::records)
                             .map(mapper);
                 }))
                 .withFinalizer(closeSession())
@@ -716,7 +748,7 @@ public abstract class ReactiveRepository<T> {
         if (ctx != null) {
             var result = ctx.getTx().run(cypher, Values.value(params));
             return Multi.createFrom().publisher(result)
-                    .flatMap(ReactiveResult::records)
+                    .onItem().transformToMultiAndConcatenate(ReactiveResult::records)
                     .onFailure().transform(t -> new RepositoryException("Failed to execute query", t));
         }
         // fallback: open/close per call
@@ -725,10 +757,10 @@ public abstract class ReactiveRepository<T> {
                 session -> {
                     if (readOnly) {
                         return session.executeRead(tx -> Multi.createFrom().publisher(tx.run(cypher, Values.value(params)))
-                                .flatMap(ReactiveResult::records));
+                                .onItem().transformToMultiAndConcatenate(ReactiveResult::records));
                     } else {
                         return session.executeWrite(tx -> Multi.createFrom().publisher(tx.run(cypher, Values.value(params)))
-                                .flatMap(ReactiveResult::records));
+                                .onItem().transformToMultiAndConcatenate(ReactiveResult::records));
                     }
                 })
                 .withFinalizer(closeSession())
