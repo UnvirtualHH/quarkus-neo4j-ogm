@@ -28,6 +28,16 @@ public interface EntityMapper<T> {
 
     String getNodeIdPropertyName();
 
+    /**
+     * Returns the Neo4j label of the entity, or {@code null} if the mapper does not map a node entity.
+     * Generated mappers return the {@code @NodeEntity} label.
+     *
+     * @return the label, or {@code null}
+     */
+    default String getNodeLabel() {
+        return null;
+    }
+
     void setRelation(T entity, String relationType, Object relatedEntity);
 
     /**

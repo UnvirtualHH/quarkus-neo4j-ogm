@@ -49,6 +49,12 @@ public class MapperGenerator {
         MethodSpec toDbMethod = generateToDbMethod(entityType, processingEnv);
         MethodSpec getNodeIdMethod = generateGetNodeIdMethod(entityType);
         MethodSpec getNodeIdPropertyNameMethod = generateGetNodeIdPropertyName(entityType);
+        MethodSpec getNodeLabelMethod = MethodSpec.methodBuilder("getNodeLabel")
+                .addAnnotation(Override.class)
+                .addModifiers(Modifier.PUBLIC)
+                .returns(String.class)
+                .addStatement("return $S", resolveTargetLabel(entityType.getQualifiedName().toString(), processingEnv))
+                .build();
         MethodSpec setRelationMethod = generateSetRelationMethod(entityType);
         MethodSpec registerSelfMethod = generateRegisterSelfMethod(entityType);
         MethodSpec applyPostLoadConvertersMethod = generateApplyPostLoadConvertersMethod(entityType, processingEnv);
@@ -90,6 +96,7 @@ public class MapperGenerator {
                 .addMethod(toDbMethod)
                 .addMethod(getNodeIdMethod)
                 .addMethod(getNodeIdPropertyNameMethod)
+                .addMethod(getNodeLabelMethod)
                 .addMethod(setRelationMethod)
                 .addMethod(registerSelfMethod);
 
