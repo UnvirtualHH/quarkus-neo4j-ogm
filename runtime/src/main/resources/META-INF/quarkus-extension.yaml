@@ -1,8 +1,13 @@
 name: Neo4j OGM
-description: Integration of Neo4j OGM for Quarkus
+description: Map Neo4j nodes and relationships to Java objects with build-time generated mappers and repositories, blocking and reactive
 metadata:
   keywords:
     - neo4j
     - ogm
+    - graph
+    - cypher
+    - repository
+  guide: https://github.com/UnvirtualHH/quarkus-neo4j-ogm
   categories:
     - "data"
+  status: "stable"

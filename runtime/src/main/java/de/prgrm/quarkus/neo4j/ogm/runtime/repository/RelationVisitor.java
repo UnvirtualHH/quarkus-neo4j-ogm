@@ -1,7 +1,6 @@
 package de.prgrm.quarkus.neo4j.ogm.runtime.repository;
 
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -29,6 +28,9 @@ public class RelationVisitor {
      * Default max depth (can be overridden per relation via @Relationship)
      */
     private static final int DEFAULT_MAX_DEPTH = 5;
+
+    /** Above this many visited entities, the state is replaced instead of cleared after an operation. */
+    private static final int SHRINK_THRESHOLD = 1024;
 
     /**
      * Used to extract entity ids without reflection, via the generated mappers.
@@ -120,10 +122,13 @@ public class RelationVisitor {
         }
 
         context.stats.entitiesVisited++;
-        context.traversalPath.add(new TraversalStep(
-                entity.getClass().getSimpleName(),
-                entityId,
-                context.traversalPath.size()));
+        // the path is diagnostics only: recording it costs an allocation per entity
+        if (context.debug || LOG.isTraceEnabled()) {
+            context.traversalPath.add(new TraversalStep(
+                    entity.getClass().getSimpleName(),
+                    entityId,
+                    context.traversalPath.size()));
+        }
     }
 
     /**
@@ -167,11 +172,11 @@ public class RelationVisitor {
      * Get current traversal depth.
      */
     public int getCurrentDepth() {
-        return CONTEXT.get().traversalPath.size();
+        return CONTEXT.get().stats.entitiesVisited;
     }
 
     /**
-     * Get traversal path (for debugging).
+     * Get traversal path (for debugging). Only recorded with {@link #setDebug(boolean) debug} or TRACE logging.
      */
     public List<TraversalStep> getTraversalPath() {
         return new ArrayList<>(CONTEXT.get().traversalPath);
@@ -189,6 +194,13 @@ public class RelationVisitor {
      */
     public void reset() {
         VisitorContext context = CONTEXT.get();
+        if (context.visitedIds.size() + context.visitedObjects.size() > SHRINK_THRESHOLD) {
+            // clear() keeps the capacity: do not pin the tables of a large load to a pooled thread
+            VisitorContext fresh = new VisitorContext();
+            fresh.debug = context.debug;
+            CONTEXT.set(fresh);
+            return;
+        }
         context.visitedIds.clear();
         context.visitedObjects.clear();
         context.traversalPath.clear();
@@ -237,11 +249,12 @@ public class RelationVisitor {
     // ========================= Inner Classes =========================
 
     private static class VisitorContext {
-        final Set<Object> visitedIds = ConcurrentHashMap.newKeySet();
-        final Set<IdentityWrapper> visitedObjects = ConcurrentHashMap.newKeySet();
+        // thread confined (ThreadLocal): no concurrent collections needed
+        final Set<Object> visitedIds = new HashSet<>();
+        final Set<IdentityWrapper> visitedObjects = new HashSet<>();
         final List<TraversalStep> traversalPath = new ArrayList<>();
         final VisitorStats stats = new VisitorStats();
-        final Set<String> persistedEntities = ConcurrentHashMap.newKeySet();
+        final Set<String> persistedEntities = new HashSet<>();
         int maxDepth = DEFAULT_MAX_DEPTH;
         boolean debug = false;
     }

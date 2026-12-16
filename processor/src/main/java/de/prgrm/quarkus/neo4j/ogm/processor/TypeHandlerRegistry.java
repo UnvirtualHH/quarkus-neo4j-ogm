@@ -16,24 +16,14 @@ public class TypeHandlerRegistry {
             // ConverterTypeHandler must be first to check for @Convert annotation
             // before other type-based handlers
             new ConverterTypeHandler(),
-            new StringTypeHandler(),
-            new IntegerTypeHandler(),
-            new LongTypeHandler(),
-            new DoubleTypeHandler(),
-            new BooleanTypeHandler(),
+            new SimpleValueTypeHandler(),
             new EnumTypeHandler(),
             new CharTypeHandler(),
-            new FloatTypeHandler(),
-            new ListTypeHandler(),
-            new MapTypeHandler(),
-            new LocalDateTimeTypeHandler(),
-            new InstantTypeHandler(),
-            new LocalDateTypeHandler(),
             new UUIDTypeHandler(),
-            new OffsetDateTimeTypeHandler(),
+            new InstantTypeHandler(),
+            new CollectionTypeHandler(),
             new GeoPointTypeHandler(),
             new PointTypeHandler(),
-            new SetTypeHandler(),
             new ByteArrayTypeHandler());
 
     private static Types types;
@@ -44,8 +34,22 @@ public class TypeHandlerRegistry {
         elements = env.getElementUtils();
     }
 
+    /** The type utilities of the current processing environment. */
+    public static Types types() {
+        return types;
+    }
+
+    /** The element utilities of the current processing environment. */
+    public static Elements elements() {
+        return elements;
+    }
+
     public static Optional<TypeHandler> findHandler(VariableElement field, Types types, Elements elements) {
         return handlers.stream().filter(h -> h.supports(field, types, elements)).findFirst();
+    }
+
+    public static Optional<TypeHandler> findHandler(VariableElement field) {
+        return findHandler(field, types, elements);
     }
 
     public static Optional<TypeHandler> findHandler(String fqcn) {

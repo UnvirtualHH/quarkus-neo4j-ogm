@@ -38,6 +38,16 @@ public interface EntityMapper<T> {
         return null;
     }
 
+    /**
+     * Returns the stored property names of the entity (id included), or {@code null} if unknown.
+     * Generated mappers return the names of all properties they write, honouring {@code @Property} names.
+     *
+     * @return stored property names of the entity (id included), or null if unknown
+     */
+    default java.util.Set<String> getPropertyNames() {
+        return null;
+    }
+
     void setRelation(T entity, String relationType, Object relatedEntity);
 
     /**

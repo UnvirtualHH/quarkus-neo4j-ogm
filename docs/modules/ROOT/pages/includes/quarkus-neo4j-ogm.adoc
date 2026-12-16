@@ -19,7 +19,9 @@ Whether to create a unique constraint on the `@NodeId` property of every `@NodeE
 
 The constraint guarantees that two nodes with the same label never share an id, also when they are created concurrently, and its backing index makes every lookup by id (find, update, delete, relationship loading) an index seek instead of a label scan.
 
-Existing constraints are left as they are. Startup fails if a constraint cannot be created, e.g. because the database already contains duplicate ids or the user lacks the privilege to change the schema.
+Existing constraints are left as they are. Startup fails if a constraint cannot be created, e.g. because the database already contains duplicate ids or the user lacks the privilege to change the schema; disable this option if the schema is managed elsewhere (e.g. by migrations).
+
+The constraints are named `<label>.<property>_unique`.
 
 
 ifdef::add-copy-button-to-env-var[]
@@ -30,7 +32,7 @@ Environment variable: `+++QUARKUS_NEO4J_OGM_CREATE_ID_CONSTRAINTS+++`
 endif::add-copy-button-to-env-var[]
 --
 |boolean
-|`+++false+++`
+|`+++true+++`
 
 |===
 

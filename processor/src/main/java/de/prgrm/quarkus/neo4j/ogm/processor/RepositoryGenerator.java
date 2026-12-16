@@ -17,8 +17,6 @@ import com.palantir.javapoet.ParameterizedTypeName;
 import com.palantir.javapoet.TypeName;
 import com.palantir.javapoet.TypeSpec;
 
-import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.Relationship;
-
 public class RepositoryGenerator {
 
     public void generateRepository(
@@ -37,8 +35,7 @@ public class RepositoryGenerator {
                 .build();
 
         // Check if the entity has relationships
-        boolean hasRelationships = entityType.getEnclosedElements().stream()
-                .anyMatch(e -> e.getAnnotation(Relationship.class) != null);
+        boolean hasRelationships = !EntityModel.of(entityType, processingEnv).relationships().isEmpty();
 
         // Build constructor with proper parameter order: loader vor visitor
         MethodSpec.Builder constructorBuilder = MethodSpec.constructorBuilder()

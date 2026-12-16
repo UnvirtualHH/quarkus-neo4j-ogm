@@ -16,6 +16,7 @@
     <description>Integration tests for the Quarkus Neo4j OGM extension</description>
 
     <properties>
+        <maven.deploy.skip>true</maven.deploy.skip>
         <skipITs>false</skipITs>
     </properties>
 
@@ -36,6 +37,14 @@
 
     <build>
         <plugins>
+            <!-- Test/docs module: never published to Maven Central -->
+            <plugin>
+                <groupId>org.sonatype.central</groupId>
+                <artifactId>central-publishing-maven-plugin</artifactId>
+                <configuration>
+                    <skipPublishing>true</skipPublishing>
+                </configuration>
+            </plugin>
             <!-- Build the Quarkus app -->
             <plugin>
                 <groupId>io.quarkus</groupId>

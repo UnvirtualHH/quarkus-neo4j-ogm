@@ -76,4 +76,22 @@ public class PersonTransactionalTest {
 
         assertTrue(personRepository.existsById(saved.getId().toString()));
     }
+
+    @Test
+    @Order(4)
+    void errorRollsBackAndUnbindsTheTransaction() {
+        long before = personRepository.count();
+        Person c = new Person();
+        c.setName("Carol");
+
+        assertThrows(AssertionError.class, () -> txService.createWithErrorNotException(c));
+
+        assertEquals(before, personRepository.count(), "rolled back");
+        assertFalse(txManager.isTransactionActive(), "no transaction left bound to the thread");
+        assertTrue(txService.transactionActive(), "a new @Transactional method gets a fresh transaction");
+        assertFalse(txManager.isTransactionActive());
+    }
+
+    @Inject
+    de.prgrm.quarkus.neo4j.ogm.runtime.tx.TransactionManager txManager;
 }

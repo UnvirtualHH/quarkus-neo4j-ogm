@@ -4,9 +4,22 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.inject.Inject;
+
+import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.EntityMapperRegistry;
 
 @ApplicationScoped
 public class ReactiveRepositoryRegistry {
+
+    @Inject
+    EntityMapperRegistry mappers;
+
+    /**
+     * The entity mappers, to resolve labels and id properties of related entities.
+     */
+    public EntityMapperRegistry mappers() {
+        return mappers;
+    }
 
     private final Map<Class<?>, ReactiveRepository<?>> registry = new ConcurrentHashMap<>();
 

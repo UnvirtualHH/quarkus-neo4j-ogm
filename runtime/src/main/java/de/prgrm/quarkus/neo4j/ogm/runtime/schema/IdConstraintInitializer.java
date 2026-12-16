@@ -87,7 +87,8 @@ public class IdConstraintInitializer {
             String property = mapper.getNodeIdPropertyName();
             CypherIdentifier.requireValidIdentifier(label);
             CypherIdentifier.requireValidIdentifier(property);
-            String name = label + "_" + property + "_unique";
+            // '.' cannot occur in a label or property, so the name is unique per label and property
+            String name = label + "." + property + "_unique";
             statements.putIfAbsent(label + ":" + property,
                     "CREATE CONSTRAINT `" + name + "` IF NOT EXISTS FOR (n:`" + label + "`) REQUIRE n.`" + property
                             + "` IS UNIQUE");

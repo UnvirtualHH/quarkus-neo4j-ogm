@@ -1,8 +1,11 @@
-= Quarkus Neo4j Ogm
+= Quarkus Neo4j OGM
 
 include::./includes/attributes.adoc[]
 
-TIP: Describe what the extension does here.
+An object-graph mapper for Neo4j in Quarkus. Mappers, blocking and reactive repositories and relationship
+loaders are generated at compile time by an annotation processor, so the extension uses no reflection at runtime
+and works in native images. Connections, TLS and authentication are configured through the
+https://docs.quarkiverse.io/quarkus-neo4j/dev/index.html[Quarkus Neo4j] extension.
 
 == Installation
 
@@ -36,9 +39,45 @@ The mappers and repositories are generated at compile time by an annotation proc
 With Gradle, add `de.prgrm.quarkus-neo4j-ogm:quarkus-neo4j-ogm-processor` to the `annotationProcessor`
 configuration.
 
+The usage guide (entities, repositories, saving graphs, queries, filters, paging and transactions) is in the
+https://github.com/UnvirtualHH/quarkus-neo4j-ogm#readme[README].
+
+[[production-security]]
+== Production Security
+
+The connection is configured with the `quarkus.neo4j.*` properties of the Quarkus Neo4j extension:
+
+* Use a `neo4j+s://` or `bolt+s://` URI. With a plain scheme and `quarkus.neo4j.encrypted=true`, also set
+`quarkus.neo4j.trust-settings.hostname-verification-enabled=true` (default `false`) and a trust strategy.
+* Never use `trust-all-certificates` or the `+ssc` schemes outside local development.
+* Pass the password through an environment variable or a secret-backed config source; never commit it.
+* Use a least-privilege database user. It only needs the privilege to create constraints while
+`quarkus.neo4j-ogm.create-id-constraints` is enabled.
+
+[source,properties]
+----
+%prod.quarkus.neo4j.uri=neo4j+s://neo4j.example.com:7687
+%prod.quarkus.neo4j.authentication.username=app_user
+%prod.quarkus.neo4j.authentication.password=${NEO4J_PASSWORD}
+
+# DEV ONLY: plaintext connection to a local database
+%dev.quarkus.neo4j.uri=bolt://localhost:7687
+----
+
+See https://github.com/UnvirtualHH/quarkus-neo4j-ogm#production-security[Production Security] in the README
+for details.
+
+[[upgrading]]
+== Upgrading from 1.x
+
+2.0.0 requires Quarkus 4 and Java 21 and contains breaking changes: the annotation processor is a separate
+artifact, Filter `EQ`/`NE` compare strings case-sensitively, id constraints are created by default, existing
+related entities are only linked (no longer overwritten) when saving, `@ReactiveTransactional` was replaced by
+`ReactiveTransactionManager#inTransaction`, and both APIs share one exception hierarchy. See
+https://github.com/UnvirtualHH/quarkus-neo4j-ogm#upgrading-from-1x[Upgrading from 1.x] in the README for the
+full list.
+
 [[extension-configuration-reference]]
 == Extension Configuration Reference
-
-TIP: Remove this section if you don't have Quarkus configuration properties in your extension.
 
 include::includes/quarkus-neo4j-ogm.adoc[leveloffset=+1, opts=optional]

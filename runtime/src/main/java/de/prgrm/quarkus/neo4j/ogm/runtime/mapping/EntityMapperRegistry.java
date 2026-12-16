@@ -10,8 +10,21 @@ public class EntityMapperRegistry {
 
     private final Map<Class<?>, EntityMapper<?>> registry = new ConcurrentHashMap<>();
 
+    private final Map<String, EntityMapper<?>> byLabel = new ConcurrentHashMap<>();
+
     public <T> void registerSelf(Class<T> type, EntityMapper<T> mapper) {
         registry.put(type, mapper);
+        String label = mapper.getNodeLabel();
+        if (label != null) {
+            byLabel.putIfAbsent(label, mapper);
+        }
+    }
+
+    /**
+     * Returns the mapper of the node entity with the given label, or {@code null} if there is none.
+     */
+    public EntityMapper<?> findByLabel(String label) {
+        return byLabel.get(label);
     }
 
     @SuppressWarnings("unchecked")

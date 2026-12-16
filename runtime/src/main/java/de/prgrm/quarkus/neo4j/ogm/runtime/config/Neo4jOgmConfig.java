@@ -21,8 +21,11 @@ public interface Neo4jOgmConfig {
      * relationship loading) an index seek instead of a label scan.
      * <p>
      * Existing constraints are left as they are. Startup fails if a constraint cannot be created, e.g. because
-     * the database already contains duplicate ids or the user lacks the privilege to change the schema.
+     * the database already contains duplicate ids or the user lacks the privilege to change the schema; disable
+     * this option if the schema is managed elsewhere (e.g. by migrations).
+     * <p>
+     * The constraints are named {@code <label>.<property>_unique}.
      */
-    @WithDefault("false")
+    @WithDefault("true")
     boolean createIdConstraints();
 }

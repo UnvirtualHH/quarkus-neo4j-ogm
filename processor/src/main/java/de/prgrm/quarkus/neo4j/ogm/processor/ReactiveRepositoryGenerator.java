@@ -2,7 +2,6 @@ package de.prgrm.quarkus.neo4j.ogm.processor;
 
 import java.io.IOException;
 import java.util.*;
-import java.util.regex.Pattern;
 
 import javax.annotation.processing.ProcessingEnvironment;
 import javax.lang.model.element.Modifier;
@@ -18,11 +17,7 @@ import com.palantir.javapoet.ParameterizedTypeName;
 import com.palantir.javapoet.TypeName;
 import com.palantir.javapoet.TypeSpec;
 
-import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.Relationship;
-
 public class ReactiveRepositoryGenerator {
-
-    private static final Pattern PARAM_PATTERN = Pattern.compile("\\$(\\w+)");
 
     public void generateReactiveRepository(
             String packageName,
@@ -41,8 +36,7 @@ public class ReactiveRepositoryGenerator {
                 .build();
 
         // Does this entity have relationships?
-        boolean hasRelationships = entityType.getEnclosedElements().stream()
-                .anyMatch(e -> e.getAnnotation(Relationship.class) != null);
+        boolean hasRelationships = !EntityModel.of(entityType, processingEnv).relationships().isEmpty();
 
         // constructor
         MethodSpec.Builder constructorBuilder = MethodSpec.constructorBuilder()
@@ -114,14 +108,5 @@ public class ReactiveRepositoryGenerator {
             processingEnv.getMessager().printMessage(javax.tools.Diagnostic.Kind.ERROR,
                     "Failed to generate reactive repository: " + e.getMessage());
         }
-    }
-
-    private static boolean hasReturn(String cypher) {
-        return cypher.toUpperCase(Locale.ROOT).matches(".*\\bRETURN\\b.*");
-    }
-
-    private static boolean hasWriteClause(String cypher) {
-        return cypher.toUpperCase(Locale.ROOT)
-                .matches(".*\\b(CREATE|MERGE|SET|DELETE|DETACH|REMOVE)\\b.*");
     }
 }

@@ -7,11 +7,9 @@ import java.util.function.Function;
 import org.neo4j.driver.*;
 import org.neo4j.driver.Record;
 
-import de.prgrm.quarkus.neo4j.ogm.runtime.enums.RelationshipMode;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.EntityMapper;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.EntityWithRelations;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.RelationLoader;
-import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.RelationshipData;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.errors.Neo4jExceptionTranslator;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.errors.NotFoundRepositoryException;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.util.CypherIdentifier;
@@ -200,7 +198,7 @@ public abstract class Repository<T> {
 
                 if (!result.hasNext()) {
                     throw new NotFoundRepositoryException(
-                            getEntityType().getSimpleName() + " not found for id=" + id);
+                            getEntityType().getSimpleName() + " not found");
                 }
 
                 Record rec = result.next();
@@ -252,12 +250,12 @@ public abstract class Repository<T> {
     }
 
     public List<T> findAll(Pageable pageable, Sortable sortable) {
+        // validated before the transaction, so invalid arguments are reported as they are
+        String cypher = "MATCH (n:" + label + ") RETURN n AS node " + sortClause(sortable) + " SKIP $skip LIMIT $limit";
+        Map<String, Object> parameters = PagedCypher.pageParameters(Map.of(), pageable);
         try {
             return inReadTx(tx -> {
-                String sortClause = (sortable != null) ? sortable.toCypher("n") : "";
-                String cypher = String.format("MATCH (n:%s) RETURN n AS node %s SKIP $skip LIMIT $limit", label, sortClause);
-                Map<String, Object> params = Map.of("skip", pageable.page() * pageable.size(), "limit", pageable.size());
-                var result = tx.run(cypher, params);
+                var result = tx.run(cypher, parameters);
                 List<T> entities = result.list(rec -> {
                     String alias = resolveAlias(rec);
                     return entityMapper.map(rec, alias);
@@ -272,32 +270,9 @@ public abstract class Repository<T> {
     }
 
     public Paged<T> findAllPaged(Pageable pageable, Sortable sortable) {
-        try {
-            String sortClause = (sortable != null) ? sortable.toCypher("n") : "";
-
-            // Single transaction for both content and count - avoids N+1 and ensures consistency
-            return inReadTx(tx -> {
-                // Count query
-                String countCypher = String.format("MATCH (n:%s) RETURN count(n) AS count", label);
-                long total = tx.run(countCypher).single().get("count").asLong();
-
-                // Content query
-                String contentCypher = String.format("MATCH (n:%s) RETURN n AS node %s SKIP $skip LIMIT $limit", label,
-                        sortClause);
-                Map<String, Object> params = Map.of("skip", pageable.page() * pageable.size(), "limit", pageable.size());
-                var result = tx.run(contentCypher, params);
-                List<T> entities = result.list(rec -> {
-                    String alias = resolveAlias(rec);
-                    return entityMapper.map(rec, alias);
-                });
-                loadRelations(entities, tx);
-
-                return new Paged<>(entities, total, pageable.page(), pageable.size());
-            });
-        } finally {
-            if (relationVisitor != null)
-                relationVisitor.reset();
-        }
+        return paged(
+                PagedCypher.of("MATCH (n:" + label + ")", null, Map.of(), pageable, sortable, entityMapper.getPropertyNames()),
+                pageable);
     }
 
     public long count() {
@@ -312,101 +287,45 @@ public abstract class Repository<T> {
         }
     }
 
+    /**
+     * Creates the entity and its relationships in one transaction. Related entities that already exist are
+     * only linked (see {@link GraphWritePlan}).
+     *
+     * @return the given entity, with its generated id set
+     */
     public T create(T entity) {
-        try {
-            return inWriteTx(tx -> {
-                EntityWithRelations data = entityMapper.toDb(entity);
-                Object id = entityMapper.getNodeId(entity);
-
-                var result = tx.run("CREATE (n:" + label + " $props) RETURN n AS node",
-                        Values.parameters("props", data.getProperties()));
-                Record rec = result.single();
-                String alias = resolveAlias(rec);
-                T saved = entityMapper.map(rec, alias);
-
-                persistRelationships(tx, label, id, data.getRelationships(), data.getPersistableRelationshipKeys(),
-                        new HashSet<>());
-                return saved;
-            });
-        } finally {
-            if (relationVisitor != null)
-                relationVisitor.reset();
-        }
+        return save(GraphWritePlan.Mode.CREATE, true, List.of(requireEntity(entity))).getFirst();
     }
 
     /**
-     * Batch create multiple entities in a single transaction using UNWIND for optimal performance.
-     * Relationships are NOT persisted in batch mode - use createAll() if you need relationship persistence.
+     * Batch create multiple entities in a single transaction. Relationships are NOT persisted - use
+     * {@link #createAll(List)} for that.
      *
      * @param entities the entities to create
-     * @return list of created entities
+     * @return the given entities, with their generated ids set
      */
     public List<T> createAllBatch(List<T> entities) {
         if (entities == null || entities.isEmpty()) {
             return List.of();
         }
-
-        try {
-            return inWriteTx(tx -> {
-                List<Map<String, Object>> propsList = new ArrayList<>();
-                for (T entity : entities) {
-                    EntityWithRelations data = entityMapper.toDb(entity);
-                    propsList.add(data.getProperties());
-                }
-
-                String cypher = "UNWIND $batch AS props CREATE (n:" + label + ") SET n = props RETURN n AS node";
-                var result = tx.run(cypher, Values.parameters("batch", propsList));
-
-                return result.list(rec -> {
-                    String alias = resolveAlias(rec);
-                    return entityMapper.map(rec, alias);
-                });
-            });
-        } finally {
-            if (relationVisitor != null)
-                relationVisitor.reset();
-        }
+        return save(GraphWritePlan.Mode.CREATE, false, entities);
     }
 
     /**
-     * Create multiple entities with relationship persistence.
-     * Uses a single transaction but creates entities individually to support relationships.
+     * Creates multiple entities with their relationships in one transaction, with batched statements.
      *
      * @param entities the entities to create
-     * @return list of created entities
+     * @return the given entities, with their generated ids set
      */
     public List<T> createAll(List<T> entities) {
         if (entities == null || entities.isEmpty()) {
             return List.of();
         }
-
-        try {
-            return inWriteTx(tx -> {
-                List<T> results = new ArrayList<>();
-                for (T entity : entities) {
-                    EntityWithRelations data = entityMapper.toDb(entity);
-                    Object id = entityMapper.getNodeId(entity);
-
-                    var result = tx.run("CREATE (n:" + label + " $props) RETURN n AS node",
-                            Values.parameters("props", data.getProperties()));
-                    Record rec = result.single();
-                    String alias = resolveAlias(rec);
-                    T saved = entityMapper.map(rec, alias);
-
-                    persistRelationships(tx, label, id, data.getRelationships(), data.getPersistableRelationshipKeys(),
-                            new HashSet<>());
-                    results.add(saved);
-                }
-                return results;
-            });
-        } finally {
-            if (relationVisitor != null)
-                relationVisitor.reset();
-        }
+        return save(GraphWritePlan.Mode.CREATE, true, entities);
     }
 
     /**
-     * Batch delete multiple entities by their IDs in a single query.
+     * Deletes the entities with the given ids, with their relationships, in one transaction.
      *
      * @param ids the IDs of entities to delete
      */
@@ -421,9 +340,13 @@ public abstract class Repository<T> {
                     .map(this::convertId)
                     .toList();
 
-            inWriteTxVoid(tx -> tx.run(
-                    "MATCH (n:" + label + ") WHERE n." + idProperty() + " IN $ids DETACH DELETE n",
-                    Values.parameters("ids", idValues)).consume());
+            // one index seek per id, in chunks, in one transaction
+            String cypher = "UNWIND $ids AS id MATCH (n:" + label + " {" + idProperty() + ": id}) DETACH DELETE n";
+            inWriteTxVoid(tx -> {
+                for (List<Object> chunk : RelationBatch.chunks(idValues)) {
+                    tx.run(cypher, Values.parameters("ids", chunk)).consume();
+                }
+            });
         } finally {
             if (relationVisitor != null)
                 relationVisitor.reset();
@@ -431,144 +354,91 @@ public abstract class Repository<T> {
     }
 
     /**
-     * Batch merge multiple entities using UNWIND for optimal performance.
+     * Batch merge multiple entities (create or update by id) in a single transaction. Relationships are NOT
+     * persisted.
      *
      * @param entities the entities to merge
-     * @return list of merged entities
+     * @return the given entities
      */
     public List<T> mergeAllBatch(List<T> entities) {
         if (entities == null || entities.isEmpty()) {
             return List.of();
         }
-
-        try {
-            return inWriteTx(tx -> {
-                String idProp = entityMapper.getNodeIdPropertyName();
-                List<Map<String, Object>> propsList = new ArrayList<>();
-
-                for (T entity : entities) {
-                    EntityWithRelations data = entityMapper.toDb(entity);
-                    propsList.add(data.getProperties());
-                }
-
-                String cypher = "UNWIND $batch AS props " +
-                        "MERGE (n:" + label + " {" + idProp + ": props." + idProp + "}) " +
-                        "SET n += props " +
-                        "RETURN n AS node";
-
-                var result = tx.run(cypher, Values.parameters("batch", propsList));
-
-                return result.list(rec -> {
-                    String alias = resolveAlias(rec);
-                    return entityMapper.map(rec, alias);
-                });
-            });
-        } finally {
-            if (relationVisitor != null)
-                relationVisitor.reset();
-        }
+        return save(GraphWritePlan.Mode.MERGE, false, entities);
     }
 
-    private T createInternal(SimpleQueryRunner tx, EntityWithRelations entity) {
-        Map<String, Object> props = entity.getProperties();
-        String idProp = entityMapper.getNodeIdPropertyName();
-        Object id = props.get(idProp);
-
-        if (id == null) {
-            throw new IllegalStateException("No @NodeId value present");
-        }
-
-        String cypher = "MERGE (n:" + label + " {" + idProp + ": $" + idProp + "}) " +
-                "SET n += $props " +
-                "RETURN n AS node";
-
-        Map<String, Object> params = new HashMap<>();
-        params.put(idProp, id);
-        params.put("props", props);
-
-        var result = tx.run(cypher, params);
-
-        if (!result.hasNext()) {
-            throw new IllegalStateException(
-                    "MERGE did not return a node for "
-                            + getEntityType().getSimpleName()
-                            + " with id=" + id);
-        }
-
-        Record rec = result.next();
-        T saved = entityMapper.map(rec, resolveAlias(rec));
-
-        persistRelationships(tx, label, id, entity.getRelationships(), entity.getPersistableRelationshipKeys(),
-                new HashSet<>());
-        return saved;
-    }
-
+    /**
+     * Updates the entity and reconciles its relationships in one transaction: a property set to
+     * {@code null} is removed, edges of a loaded or set relationship field are added and removed to match the
+     * field. Related entities that already exist are only linked, not updated.
+     *
+     * @return the given entity
+     * @throws NotFoundRepositoryException if no node with the entity's id exists
+     */
     public T update(T entity) {
-        Object id = entityMapper.getNodeId(entity);
-        if (id == null) {
+        requireId(entity);
+        return save(GraphWritePlan.Mode.UPDATE, true, List.of(entity)).getFirst();
+    }
+
+    /**
+     * Creates or updates the entity (by id) and reconciles its relationships, like {@link #update(Object)}.
+     *
+     * @return the given entity
+     */
+    public T merge(T entity) {
+        requireId(entity);
+        return save(GraphWritePlan.Mode.MERGE, true, List.of(entity)).getFirst();
+    }
+
+    /** The ORDER BY clause on {@code n}; only mapped properties are accepted. */
+    private String sortClause(Sortable sortable) {
+        PagedCypher.requireMapped(null, sortable, entityMapper.getPropertyNames());
+        return sortable != null ? sortable.toCypher("n") : "";
+    }
+
+    private T requireEntity(T entity) {
+        if (entity == null) {
+            throw new IllegalArgumentException("Entity must not be null");
+        }
+        return entity;
+    }
+
+    private void requireId(T entity) {
+        if (entityMapper.getNodeId(requireEntity(entity)) == null) {
             throw new IllegalArgumentException("Entity ID must not be null");
         }
+    }
 
-        resetVisitor(); // Reset visitor context before update to allow relationship updates
+    private List<T> save(GraphWritePlan.Mode mode, boolean withRelationships, List<T> entities) {
         try {
-            return inWriteTx(tx -> {
-                EntityWithRelations data = entityMapper.toDb(entity);
-
-                var result = tx.run(
-                        "MATCH (n:" + label + " {" + idProperty() + ": $id}) SET n += $props RETURN n AS node",
-                        Values.parameters("id", convertId(id), "props", data.getProperties()));
-
-                if (!result.hasNext()) {
-                    throw new NotFoundRepositoryException(
-                            getEntityType().getSimpleName() + " not found for id=" + id);
-                }
-
-                Record rec = result.next();
-                T updated = entityMapper.map(rec, resolveAlias(rec));
-                persistRelationships(tx, label, id, data.getRelationships(), data.getPersistableRelationshipKeys(),
-                        new HashSet<>());
-                return updated;
-            });
+            List<EntityWithRelations> data = new ArrayList<>(entities.size());
+            for (T entity : entities) {
+                data.add(entityMapper.toDb(requireEntity(entity)));
+            }
+            GraphWritePlan plan = GraphWritePlan.of(mode, withRelationships, label, idProperty(), data,
+                    registry.mappers());
+            inWriteTxVoid(tx -> execute(tx, plan));
+            return new ArrayList<>(entities);
         } finally {
             resetVisitor();
         }
     }
 
-    public T merge(T entity) {
-        Object id = entityMapper.getNodeId(entity);
-        if (id == null) {
-            throw new IllegalArgumentException("Entity ID cannot be null");
+    private void execute(SimpleQueryRunner tx, GraphWritePlan plan) {
+        Set<String> existing = new HashSet<>();
+        for (GraphWritePlan.Statement query : plan.existenceQueries()) {
+            tx.run(query.cypher(), query.parameters()).forEachRemaining(rec -> existing
+                    .add(GraphWritePlan.existingKey(rec.get("label").asString(), rec.get("id").asObject())));
         }
-
-        resetVisitor(); // Reset visitor context before merge to allow relationship updates
-        try {
-            return inWriteTx(tx -> {
-                EntityWithRelations data = entityMapper.toDb(entity);
-
-                var result = tx.run(
-                        "MERGE (n:" + label + " {" + idProperty() + ": $id}) " +
-                                "SET n += $props " +
-                                "RETURN n AS node",
-                        Values.parameters(
-                                "id", convertId(id),
-                                "props", data.getProperties()));
-
-                if (!result.hasNext()) {
-                    throw new IllegalStateException(
-                            "MERGE did not return a node for "
-                                    + getEntityType().getSimpleName()
-                                    + " with id=" + id);
+        for (GraphWritePlan.Statement statement : plan.writes(existing)) {
+            var result = tx.run(statement.cypher(), statement.parameters());
+            if (statement.expectedCount() >= 0) {
+                if (result.single().get("count").asLong() < statement.expectedCount()) {
+                    throw new NotFoundRepositoryException(getEntityType().getSimpleName() + " not found");
                 }
-
-                Record rec = result.next();
-                T merged = entityMapper.map(rec, resolveAlias(rec));
-
-                persistRelationships(tx, label, id, data.getRelationships(), data.getPersistableRelationshipKeys(),
-                        new HashSet<>());
-                return merged;
-            });
-        } finally {
-            resetVisitor();
+            } else {
+                result.consume();
+            }
         }
     }
 
@@ -648,93 +518,42 @@ public abstract class Repository<T> {
     }
 
     public List<T> query(String cypher, Map<String, Object> parameters, Pageable pageable, Sortable sortable) {
-        try {
-            return inReadTx(tx -> {
-                String sortClause = (sortable != null) ? sortable.toCypher("n") : "";
-                String pagedCypher = String.format("%s %s SKIP $skip LIMIT $limit", cypher, sortClause);
-                Map<String, Object> params = new HashMap<>(parameters);
-                params.put("skip", pageable.page() * pageable.size());
-                params.put("limit", pageable.size());
-                var result = tx.run(pagedCypher, params);
-                List<T> entities = result.list(rec -> {
-                    String alias = resolveAlias(rec);
-                    return entityMapper.map(rec, alias);
-                });
-                loadRelations(entities, tx);
-                return entities;
-            });
-        } finally {
-            if (relationVisitor != null)
-                relationVisitor.reset();
-        }
+        Map<String, Object> params = PagedCypher.pageParameters(parameters, pageable);
+        String sortClause = sortClause(sortable);
+        return query(cypher + " " + sortClause + " SKIP $skip LIMIT $limit", params);
     }
 
     public Paged<T> queryPaged(String baseCypher, Filter filter, Pageable pageable, Sortable sortable) {
         return queryPaged(baseCypher, filter, Map.of(), pageable, sortable);
     }
 
+    /**
+     * One page of the entities bound to {@code n} by the base query, filtered and sorted, with the total count,
+     * both read in one transaction.
+     *
+     * @param baseCypher the base query, binding {@code n} and returning nothing, e.g. {@code MATCH (n:Person)}
+     */
     public Paged<T> queryPaged(String baseCypher, Filter filter, Map<String, Object> parameters,
             Pageable pageable, Sortable sortable) {
-        try {
-            Filter.CypherFragment frag = (filter != null) ? filter.toCypher("n") : new Filter.CypherFragment("", Map.of());
-            String sortClause = (sortable != null) ? sortable.toCypher("n") : "";
-
-            Map<String, Object> allParams = new HashMap<>(parameters);
-            allParams.putAll(frag.params());
-            allParams.put("skip", pageable.page() * pageable.size());
-            allParams.put("limit", pageable.size());
-
-            // Single transaction for both count and content - avoids inconsistency and extra roundtrip
-            return inReadTx(tx -> {
-                // Count query first
-                String countCypher = String.format("%s %s RETURN count(n) AS count", baseCypher, frag.clause());
-                long total = tx.run(countCypher, allParams).single().get("count").asLong();
-
-                // Content query
-                String pagedCypher = String.format("%s %s RETURN n AS node %s SKIP $skip LIMIT $limit",
-                        baseCypher, frag.clause(), sortClause);
-                var result = tx.run(pagedCypher, allParams);
-                List<T> entities = result.list(rec -> {
-                    String alias = resolveAlias(rec);
-                    return entityMapper.map(rec, alias);
-                });
-                loadRelations(entities, tx);
-
-                return new Paged<>(entities, total, pageable.page(), pageable.size());
-            });
-        } finally {
-            if (relationVisitor != null)
-                relationVisitor.reset();
-        }
+        return paged(PagedCypher.of(baseCypher, filter, parameters, pageable, sortable, entityMapper.getPropertyNames()),
+                pageable);
     }
 
     public Paged<T> queryPaged(String baseCypher, Map<String, Object> parameters, Pageable pageable, Sortable sortable) {
+        return queryPaged(baseCypher, null, parameters, pageable, sortable);
+    }
+
+    private Paged<T> paged(PagedCypher query, Pageable pageable) {
         try {
-            String sortClause = (sortable != null) ? sortable.toCypher("n") : "";
-            Map<String, Object> allParams = new HashMap<>(parameters);
-            allParams.put("skip", pageable.page() * pageable.size());
-            allParams.put("limit", pageable.size());
-
-            // Single transaction for both count and content - avoids inconsistency and extra roundtrip
             return inReadTx(tx -> {
-                // Count query first
-                String countCypher = baseCypher + " RETURN count(n) AS count";
-                long total = tx.run(countCypher, parameters).single().get("count").asLong();
-
-                // Content query
-                String pagedCypher = baseCypher + " RETURN n AS node " + sortClause + " SKIP $skip LIMIT $limit";
-                var result = tx.run(pagedCypher, allParams);
-                List<T> entities = result.list(rec -> {
-                    String alias = resolveAlias(rec);
-                    return entityMapper.map(rec, alias);
-                });
+                long total = tx.run(query.countQuery(), query.countParameters()).single().get("count").asLong();
+                List<T> entities = tx.run(query.contentQuery(), query.contentParameters())
+                        .list(rec -> entityMapper.map(rec, resolveAlias(rec)));
                 loadRelations(entities, tx);
-
                 return new Paged<>(entities, total, pageable.page(), pageable.size());
             });
         } finally {
-            if (relationVisitor != null)
-                relationVisitor.reset();
+            resetVisitor();
         }
     }
 
@@ -893,160 +712,6 @@ public abstract class Repository<T> {
     protected void resetVisitor() {
         if (relationVisitor != null) {
             relationVisitor.reset();
-        }
-    }
-
-    // ========================= Relationship Persistence =========================
-
-    private void persistRelationships(
-            SimpleQueryRunner tx,
-            String sourceLabel,
-            Object fromId,
-            List<RelationshipData> relationships,
-            Set<String> declaredKeys,
-            Set<String> visited) {
-
-        List<RelationshipData> rels = (relationships != null) ? relationships : List.of();
-        Set<String> relationshipTypes = (declaredKeys != null) ? declaredKeys : Set.of();
-
-        // Proceed when there is anything to persist OR any declared relationship type to clear.
-        // Clearing must run even when no relationships are present so that emptied relations are
-        // detached from the DB (issue #69).
-        if (fromId == null || (rels.isEmpty() && relationshipTypes.isEmpty())) {
-            return;
-        }
-
-        if (relationVisitor == null) {
-            throw new IllegalStateException("RelationVisitor is required but not available");
-        }
-
-        if (!relationVisitor.markPersisted(sourceLabel, fromId)) {
-            return;
-        }
-
-        // First, delete all existing edges of every declared persistable relationship type so that
-        // both updated and removed relationships are detached before we re-create the current ones.
-        // The delete is scoped to the target label so that relationships sharing a type but pointing
-        // to different node types (issue #60) are cleared independently.
-        for (String typeKey : relationshipTypes) {
-            String[] parts = typeKey.split("\\|", 3);
-            String relType = CypherIdentifier.requireValidIdentifier(parts[0]);
-            String direction = parts[1];
-            String targetLabel = CypherIdentifier.requireValidIdentifier(parts[2]);
-
-            String deleteQuery = switch (direction) {
-                case "OUTGOING" ->
-                    "MATCH (n:" + sourceLabel + " {" + idProperty() + ": $id})-[r:" + relType + "]->(:" + targetLabel
-                            + ") DELETE r";
-                case "INCOMING" ->
-                    "MATCH (n:" + sourceLabel + " {" + idProperty() + ": $id})<-[r:" + relType + "]-(:" + targetLabel
-                            + ") DELETE r";
-                case "UNDIRECTED" ->
-                    "MATCH (n:" + sourceLabel + " {" + idProperty() + ": $id})-[r:" + relType + "]-(:" + targetLabel
-                            + ") DELETE r";
-                case "BOTH" -> {
-                    // Delete both directions
-                    tx.run("MATCH (n:" + sourceLabel + " {" + idProperty() + ": $id})-[r:" + relType + "]->(:" + targetLabel
-                            + ") DELETE r",
-                            Values.parameters("id", convertId(fromId)));
-                    yield "MATCH (n:" + sourceLabel + " {" + idProperty() + ": $id})<-[r:" + relType + "]-(:" + targetLabel
-                            + ") DELETE r";
-                }
-                default -> null;
-            };
-
-            if (deleteQuery != null) {
-                tx.run(deleteQuery, Values.parameters("id", convertId(fromId)));
-            }
-        }
-
-        for (RelationshipData rel : rels) {
-
-            if (rel.getMode() == RelationshipMode.FETCH_ONLY) {
-                continue;
-            }
-
-            // Relationship types are concatenated into the query, validate them defensively.
-            CypherIdentifier.requireValidIdentifier(rel.getType());
-
-            Object toId = rel.getTargetId();
-            EntityWithRelations target = rel.getTarget();
-            Repository<Object> targetRepo = null;
-
-            if (target != null) {
-                targetRepo = (Repository<Object>) registry.getRepository(target.getEntityType());
-
-                String idPropertyName = targetRepo.entityMapper.getNodeIdPropertyName();
-                Object targetEntityId = target.getProperties().get(idPropertyName);
-
-                if (targetEntityId != null) {
-                    if (!relationVisitor.wasPersisted(targetRepo.label, targetEntityId)) {
-                        Object merged = targetRepo.createInternal(tx, target); // ← TX übergeben!
-                        toId = targetRepo.entityMapper.getNodeId(merged);
-                        rel.setTargetId(toId);
-                    } else {
-                        toId = targetEntityId;
-                    }
-                } else {
-                    Object merged = targetRepo.createInternal(tx, target); // ← TX übergeben!
-                    toId = targetRepo.entityMapper.getNodeId(merged);
-                    rel.setTargetId(toId);
-                }
-            }
-
-            if (toId == null) {
-                continue;
-            }
-
-            if (targetRepo == null) {
-                targetRepo = (Repository<Object>) registry.getRepository(
-                        target != null ? target.getEntityType() : null);
-                if (targetRepo == null) {
-                    continue;
-                }
-            }
-
-            String targetLabel = targetRepo.label;
-
-            String sourceIdProperty = idProperty();
-            String targetIdProperty = targetRepo.idProperty();
-
-            Map<String, Object> params = Map.of(
-                    "from", convertId(fromId),
-                    "to", convertId(toId));
-
-            switch (rel.getDirection()) {
-                case OUTGOING -> tx.run(
-                        "MATCH (a:" + sourceLabel + " {" + sourceIdProperty + ": $from}), " +
-                                "      (b:" + targetLabel + " {" + targetIdProperty + ": $to}) " +
-                                "MERGE (a)-[:" + rel.getType() + "]->(b)",
-                        params);
-
-                case INCOMING -> tx.run(
-                        "MATCH (a:" + sourceLabel + " {" + sourceIdProperty + ": $from}), " +
-                                "      (b:" + targetLabel + " {" + targetIdProperty + ": $to}) " +
-                                "MERGE (a)<-[:" + rel.getType() + "]-(b)",
-                        params);
-
-                case UNDIRECTED -> tx.run(
-                        "MATCH (a:" + sourceLabel + " {" + sourceIdProperty + ": $from}), " +
-                                "      (b:" + targetLabel + " {" + targetIdProperty + ": $to}) " +
-                                "MERGE (a)-[:" + rel.getType() + "]-(b)",
-                        params);
-
-                case BOTH -> {
-                    tx.run(
-                            "MATCH (a:" + sourceLabel + " {" + sourceIdProperty + ": $from}), " +
-                                    "      (b:" + targetLabel + " {" + targetIdProperty + ": $to}) " +
-                                    "MERGE (a)-[:" + rel.getType() + "]->(b)",
-                            params);
-                    tx.run(
-                            "MATCH (a:" + sourceLabel + " {" + sourceIdProperty + ": $from}), " +
-                                    "      (b:" + targetLabel + " {" + targetIdProperty + ": $to}) " +
-                                    "MERGE (a)<-[:" + rel.getType() + "]-(b)",
-                            params);
-                }
-            }
         }
     }
 

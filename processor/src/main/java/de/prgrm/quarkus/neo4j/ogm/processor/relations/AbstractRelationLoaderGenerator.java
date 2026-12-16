@@ -7,72 +7,63 @@ import java.util.Map;
 
 import javax.annotation.processing.ProcessingEnvironment;
 import javax.lang.model.element.TypeElement;
-import javax.lang.model.element.VariableElement;
-import javax.lang.model.type.TypeMirror;
-import javax.lang.model.util.ElementFilter;
-import javax.lang.model.util.Types;
 
 import com.palantir.javapoet.ClassName;
 import com.palantir.javapoet.CodeBlock;
 
+import de.prgrm.quarkus.neo4j.ogm.processor.EntityModel;
 import de.prgrm.quarkus.neo4j.ogm.processor.util.MapperUtil;
+import de.prgrm.quarkus.neo4j.ogm.processor.util.MapperUtil.CollectionKind;
+import de.prgrm.quarkus.neo4j.ogm.processor.util.RelationshipField;
 import de.prgrm.quarkus.neo4j.ogm.runtime.enums.Direction;
-import de.prgrm.quarkus.neo4j.ogm.runtime.enums.RelationshipMode;
-import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.NodeEntity;
-import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.NodeId;
-import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.Relationship;
 
 abstract class AbstractRelationLoaderGenerator {
-
-    protected boolean shouldFetchRelationship(Relationship rel) {
-        return rel.mode() == RelationshipMode.FETCH_ONLY
-                || rel.mode() == RelationshipMode.FETCH_AND_PERSIST;
-    }
 
     /**
      * Builds the batch query that fetches the targets of one relationship for many source nodes at once.
      * The sources are matched by their {@code @NodeId} property ({@code $ids}), the targets by their
      * resolved label. Every row carries the source id as {@code __src} and the target as {@code node}.
+     * Undirected patterns ({@code BOTH}, {@code UNDIRECTED}) return each (source, target) pair once,
+     * even if edges exist in both directions.
      */
     protected String buildBatchQuery(String sourceLabel, String sourceIdProperty, Direction direction,
             String relationType, String targetLabel) {
         String left = direction == Direction.INCOMING ? "<-" : "-";
         String right = direction == Direction.OUTGOING ? "->" : "-";
-        return String.format("MATCH (n:%s)%s[:%s]%s(m:%s) WHERE n.%s IN $ids RETURN n.%s AS __src, m AS node",
-                sourceLabel, left, relationType, right, targetLabel, sourceIdProperty, sourceIdProperty);
+        String distinct = direction == Direction.BOTH || direction == Direction.UNDIRECTED ? "DISTINCT " : "";
+        return String.format("MATCH (n:%s)%s[:%s]%s(m:%s) WHERE n.%s IN $ids RETURN %sn.%s AS __src, m AS node",
+                sourceLabel, left, relationType, right, targetLabel, sourceIdProperty, distinct, sourceIdProperty);
     }
 
     /**
      * A relationship field that is loaded by the generated loader.
      */
-    protected record RelationField(String name, String setter, boolean isList, ClassName relatedType, int maxDepth,
-            String query) {
+    protected record RelationField(String name, String setter, CollectionKind kind, ClassName relatedType,
+            int maxDepth, String query) {
+
+        boolean isCollection() {
+            return kind != CollectionKind.NONE;
+        }
     }
 
     /**
-     * Collects the fetchable relationship fields of an entity type in declaration order.
+     * Collects the fetchable relationship fields of an entity type (inherited ones included) in
+     * declaration order.
      */
     protected List<RelationField> relationFields(TypeElement entityType, ProcessingEnvironment env) {
-        Types types = env.getTypeUtils();
-        TypeMirror listType = types.erasure(env.getElementUtils().getTypeElement("java.util.List").asType());
-        String sourceLabel = resolveLabel(entityType);
-        String sourceIdProperty = resolveIdProperty(entityType);
+        EntityModel model = EntityModel.of(entityType, env);
+        String sourceLabel = model.label();
+        String sourceIdProperty = model.idField().map(MapperUtil::getPropertyName).orElse("id");
 
         List<RelationField> fields = new ArrayList<>();
-        for (VariableElement field : ElementFilter.fieldsIn(entityType.getEnclosedElements())) {
-            Relationship rel = field.getAnnotation(Relationship.class);
-            if (rel == null || !shouldFetchRelationship(rel)) {
+        for (RelationshipField rel : model.relationships()) {
+            if (!rel.isFetched()) {
                 continue;
             }
-            String fieldType = MapperUtil.stripAnnotations(field.asType().toString());
-            boolean isList = types.isAssignable(field.asType(), listType);
-            String relatedType = isList
-                    ? fieldType.substring(fieldType.indexOf('<') + 1, fieldType.lastIndexOf('>'))
-                    : fieldType;
-            fields.add(new RelationField(field.getSimpleName().toString(), resolveSetterName(field), isList,
-                    ClassName.bestGuess(relatedType), rel.maxDepth(),
-                    buildBatchQuery(sourceLabel, sourceIdProperty, rel.direction(), rel.type(),
-                            resolveLabel(relatedType, env))));
+            fields.add(new RelationField(rel.name(), MapperUtil.resolveSetterName(rel.field()), rel.kind(),
+                    rel.targetClass(), rel.relationship().maxDepth(),
+                    buildBatchQuery(sourceLabel, sourceIdProperty, rel.relationship().direction(), rel.type(),
+                            rel.targetLabel())));
         }
         return fields;
     }
@@ -89,13 +80,13 @@ abstract class AbstractRelationLoaderGenerator {
                 .addStatement("$T<$T> items = related.getOrDefault(group.getKey(), $T.of())", List.class,
                         field.relatedType(), List.class)
                 .beginControlFlow("for (var entity : group.getValue())");
-        if (field.isList()) {
-            code.addStatement("entity.$L(new $T<>(items))", field.setter(), ArrayList.class);
+        if (field.isCollection()) {
+            code.addStatement("entity.$L(new $T<>(items))", field.setter(), field.kind().implementation());
         } else {
             code.addStatement("entity.$L(items.isEmpty() ? null : items.get(0))", field.setter());
         }
         code.endControlFlow();
-        if (field.isList()) {
+        if (field.isCollection()) {
             code.addStatement("next.addAll(items)");
         } else {
             code.beginControlFlow("if (!items.isEmpty())")
@@ -138,53 +129,6 @@ abstract class AbstractRelationLoaderGenerator {
 
     protected static final ClassName RELATION_BATCH = ClassName.get("de.prgrm.quarkus.neo4j.ogm.runtime.repository",
             "RelationBatch");
-
-    /**
-     * Resolves the Neo4j label of an entity type: the {@code @NodeEntity(label = ...)} value if present,
-     * otherwise the simple class name.
-     */
-    protected String resolveLabel(TypeElement type) {
-        NodeEntity nodeEntity = type.getAnnotation(NodeEntity.class);
-        if (nodeEntity != null && !nodeEntity.label().isEmpty()) {
-            return nodeEntity.label();
-        }
-        return type.getSimpleName().toString();
-    }
-
-    /**
-     * Resolves the label for a fully qualified type name, falling back to the simple name when the type
-     * cannot be resolved.
-     */
-    protected String resolveLabel(String qualifiedType, ProcessingEnvironment env) {
-        TypeElement te = env.getElementUtils().getTypeElement(qualifiedType);
-        if (te != null) {
-            return resolveLabel(te);
-        }
-        int lastDot = qualifiedType.lastIndexOf('.');
-        return (lastDot >= 0) ? qualifiedType.substring(lastDot + 1) : qualifiedType;
-    }
-
-    /**
-     * Resolves the property name of the {@code @NodeId} field (the field name), defaulting to {@code id}.
-     */
-    protected String resolveIdProperty(TypeElement type) {
-        for (VariableElement field : ElementFilter.fieldsIn(type.getEnclosedElements())) {
-            if (field.getAnnotation(NodeId.class) != null) {
-                return field.getSimpleName().toString();
-            }
-        }
-        return "id";
-    }
-
-    protected String resolveSetterName(VariableElement field) {
-        String name = field.getSimpleName().toString();
-        return "set" + Character.toUpperCase(name.charAt(0)) + name.substring(1);
-    }
-
-    protected String resolveGetterName(VariableElement field) {
-        String name = field.getSimpleName().toString();
-        return "get" + Character.toUpperCase(name.charAt(0)) + name.substring(1);
-    }
 
     abstract void generateRelationLoader(
             String packageName,

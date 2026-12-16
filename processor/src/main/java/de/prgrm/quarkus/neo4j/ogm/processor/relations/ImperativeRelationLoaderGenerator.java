@@ -28,7 +28,7 @@ public class ImperativeRelationLoaderGenerator extends AbstractRelationLoaderGen
             String loaderClassName,
             ProcessingEnvironment processingEnv) {
 
-        ClassName entity = ClassName.bestGuess(entityType.getQualifiedName().toString());
+        ClassName entity = ClassName.get(entityType);
 
         TypeSpec.Builder classBuilder = buildClassBase(loaderClassName, entity);
         classBuilder.addMethod(buildLoader(entity, relationFields(entityType, processingEnv)));

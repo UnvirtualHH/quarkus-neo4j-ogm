@@ -6,6 +6,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 
+import org.jboss.logging.Logger;
+
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.EntityMapper;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.EntityMapperRegistry;
 import io.smallrye.mutiny.Uni;
@@ -16,6 +18,8 @@ import io.smallrye.mutiny.Uni;
  */
 @ApplicationScoped
 public class ReactiveRelationVisitor {
+
+    private static final Logger LOG = Logger.getLogger(ReactiveRelationVisitor.class);
 
     private static final int DEFAULT_MAX_DEPTH = 5;
 
@@ -90,10 +94,13 @@ public class ReactiveRelationVisitor {
             ctx.visitedObjects.add(new IdentityWrapper(entity));
         }
         ctx.stats.entitiesVisited++;
-        ctx.traversalPath.add(new TraversalStep(
-                entity.getClass().getSimpleName(),
-                entityId,
-                ctx.traversalPath.size()));
+        // the path is diagnostics only: recording it costs an allocation per entity
+        if (LOG.isTraceEnabled()) {
+            ctx.traversalPath.add(new TraversalStep(
+                    entity.getClass().getSimpleName(),
+                    entityId,
+                    ctx.traversalPath.size()));
+        }
     }
 
     public Uni<Boolean> wasVisited(Object entity, VisitorContext ctx) {
@@ -197,6 +204,8 @@ public class ReactiveRelationVisitor {
         final VisitorStats stats = new VisitorStats();
         final Set<String> persistedEntities = ConcurrentHashMap.newKeySet();
         int maxDepth;
+        /** The transaction the relationships are loaded in, or {@code null} for a transaction per query. */
+        org.neo4j.driver.reactive.ReactiveQueryRunner runner;
 
         public VisitorContext(int maxDepth) {
             this.maxDepth = maxDepth;
