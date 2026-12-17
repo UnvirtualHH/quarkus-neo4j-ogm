@@ -18,6 +18,7 @@
     <properties>
         <maven.deploy.skip>true</maven.deploy.skip>
         <skipITs>false</skipITs>
+        <jqwik.version>1.10.2</jqwik.version>
     </properties>
 
     <dependencies>
@@ -32,6 +33,32 @@
             <groupId>io.quarkus</groupId>
             <artifactId>quarkus-junit</artifactId>
             <scope>test</scope>
+        </dependency>
+        <!-- jqwik generators for the model-based tests. Only the arbitraries are used, inside @QuarkusTest
+             (the jqwik engine does not support CDI injection); its engine is excluded from test discovery. -->
+        <dependency>
+            <groupId>net.jqwik</groupId>
+            <artifactId>jqwik-api</artifactId>
+            <version>${jqwik.version}</version>
+            <scope>test</scope>
+            <exclusions>
+                <exclusion>
+                    <groupId>org.junit.platform</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>net.jqwik</groupId>
+            <artifactId>jqwik-engine</artifactId>
+            <version>${jqwik.version}</version>
+            <scope>test</scope>
+            <exclusions>
+                <exclusion>
+                    <groupId>org.junit.platform</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
     </dependencies>
 
@@ -72,6 +99,16 @@
                             <version>${project.version}</version>
                         </dependency>
                     </annotationProcessorPaths>
+                </configuration>
+            </plugin>
+
+            <!-- jqwik is used for its generators only: keep its engine out of test discovery -->
+            <plugin>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <excludeJUnit5Engines>
+                        <excludeJUnit5Engine>jqwik</excludeJUnit5Engine>
+                    </excludeJUnit5Engines>
                 </configuration>
             </plugin>
 
