@@ -607,7 +607,7 @@ Both APIs report database failures with the same hierarchy in
 | `RepositoryException` | base class (unchecked) |
 | `NotFoundRepositoryException` | `findById` / `update` of a missing id |
 | `ConstraintViolationRepositoryException` | a constraint is violated (e.g. duplicate id) |
-| `TransientRepositoryException` | transient error that was not (or no longer) retried |
+| `TransientRepositoryException` | transient error or conflict with a concurrent transaction (deadlock, a node deleted meanwhile) that was not (or no longer) retried: retry the transaction |
 
 Messages contain the operation and the Neo4j error code but not the raw driver message (which can contain
 query data); the driver exception is kept as the cause. Invalid arguments throw `IllegalArgumentException`
@@ -617,6 +617,32 @@ query data); the driver exception is kept as the cause. Invalid arguments throw 
 
 All sessions of the extension use the driver's shared bookmark manager, so a read after a write sees that
 write, also across sessions and when reads are routed to cluster followers (causal consistency).
+
+### Concurrency
+
+Concurrent saves and deletes are serializable: the result, and which of them fail how, is as if they had run
+one after another in some order. Neo4j itself only isolates "read committed", so the OGM takes the locks
+this needs, relying on the unique constraint on the id (created by default):
+
+- a related entity that does not exist yet is created (`MERGE`) before it is linked, so two transactions
+  saving it cannot both take it for new; related entities that exist are locked until the transaction ends,
+  so they cannot be deleted before they are linked;
+- the roots are written first, which locks them before their edges are reconciled;
+- `deleteAllByIds` locks every id, also of nodes that do not exist (yet), so it never sees another
+  transaction half;
+- a node deleted by a concurrent transaction while the save waited for it is a conflict, not a silent gap.
+
+Conflicts (deadlocks, nodes deleted meanwhile) are retried automatically outside a transaction. Inside an
+explicit transaction (`@Transactional`, `ReactiveTransactionManager.inTransaction`) the OGM cannot retry:
+the transaction fails with `TransientRepositoryException` and has no effect, so retry it as a whole. The more
+transactions write the same nodes at the same time, the more often that happens.
+
+A save writes what the entity holds. Load, modify and save are separate steps: when two of them run on the
+same entity at the same time, the later save wins (there is no optimistic locking).
+
+Reads see what is committed when each of their queries runs. A load that takes several queries (one per level
+of relationships) can therefore combine states of different commits, and a node deleted meanwhile is left
+out. That is Neo4j's isolation level, also inside an explicit transaction.
 
 ## Repository API Reference
 
@@ -784,6 +810,10 @@ The project is compiled for Java 21 (the Quarkus 4 baseline) and builds on any n
   mvn verify -pl integration-tests -Dtest=ModelBasedPeerTest -Dmbt.seed=<seed> -Dmbt.tries=1
   ```
 
+- **Concurrency tests** (`it.modelbased.ConcurrentPeerTest`): several saves, deletes and transactions run at
+  the same time, the result must be explained by some serial order in the model (a failing round is
+  minimized to the fewest actions that still fail); many reads at the same time must match the model; reads
+  during writes must not fail. Replay with `-Dconcurrency.seed=<seed>`, more with `-Dconcurrency.rounds=600`.
 - **Benchmark** (`it.bench`, off by default): the OGM against hand-written driver code with the same result;
   writes the table to `integration-tests/target/benchmark-results.md`:
 
@@ -839,8 +869,9 @@ quarkus-neo4j-ogm-processor (annotation processor, compile time)
 
 1. **Plan**: the generated mapper turns the entity graph into properties and relationships; the plan collects
    roots and related entities.
-2. **Existence check**: one batched query (all labels) finds which related entities already exist; only the
-   relationships of entities that do not exist yet are followed further.
+2. **Existence check**: one batched query (all labels) creates the related entities that do not exist yet
+   and locks those that do (see [Concurrency](#concurrency)); only the relationships of entities it created
+   are followed further.
 3. **Write**: batched `UNWIND` parts write the roots, create missing related entities and reconcile edges,
    packed into as few statements as possible (up to 5,000 rows each), all in one transaction.
 

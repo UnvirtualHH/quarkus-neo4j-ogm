@@ -107,7 +107,11 @@ public abstract class Repository<T> {
             try (Session session = driver.session(Neo4jSessions.write(driver))) {
                 return session.executeWrite(tx -> {
                     beginAttempt();
-                    return work.apply(tx);
+                    try {
+                        return work.apply(tx);
+                    } catch (RuntimeException e) {
+                        throw Neo4jExceptionTranslator.retryableOnConflict(e);
+                    }
                 });
             }
         } catch (Exception e) {
@@ -130,7 +134,11 @@ public abstract class Repository<T> {
             try (Session session = driver.session(Neo4jSessions.read(driver))) {
                 return session.executeRead(tx -> {
                     beginAttempt();
-                    return work.apply(tx);
+                    try {
+                        return work.apply(tx);
+                    } catch (RuntimeException e) {
+                        throw Neo4jExceptionTranslator.retryableOnConflict(e);
+                    }
                 });
             }
         } catch (Exception e) {
@@ -341,8 +349,10 @@ public abstract class Repository<T> {
                     .map(this::convertId)
                     .toList();
 
-            // one index seek per id, in chunks, in one transaction
-            String cypher = "UNWIND $ids AS id MATCH (n:" + label + " {" + idProperty() + ": id}) DETACH DELETE n";
+            // MERGE, not MATCH: it locks every id until the transaction ends, also one that does not exist (whose
+            // node it creates and the same statement deletes again, invisible to others). Otherwise a concurrent
+            // transaction creating several of the nodes could be seen half: the ids are looked up one by one.
+            String cypher = "UNWIND $ids AS id MERGE (n:" + label + " {" + idProperty() + ": id}) DETACH DELETE n";
             inWriteTxVoid(tx -> {
                 for (List<Object> chunk : RelationBatch.chunks(idValues)) {
                     tx.run(cypher, Values.parameters("ids", chunk)).consume();
@@ -418,9 +428,13 @@ public abstract class Repository<T> {
                 data.add(withRelationships ? entityMapper.toDb(entity)
                         : ToDbCycleGuard.propertiesOnly(() -> entityMapper.toDb(entity)));
             }
+            // made (and validated) outside the transaction, restarted by every attempt of it
             GraphWritePlan plan = GraphWritePlan.of(mode, withRelationships, label, idProperty(), data,
                     registry.mappers());
-            inWriteTxVoid(tx -> execute(tx, plan));
+            inWriteTxVoid(tx -> {
+                plan.restart();
+                execute(tx, plan);
+            });
             return new ArrayList<>(entities);
         } finally {
             resetVisitor();
@@ -430,20 +444,30 @@ public abstract class Repository<T> {
     private void execute(SimpleQueryRunner tx, GraphWritePlan plan) {
         for (GraphWritePlan.Statement query = plan.existenceQuery(); query != null; query = plan.existenceQuery()) {
             Set<String> existing = new HashSet<>();
-            tx.run(query.cypher(), query.parameters()).forEachRemaining(rec -> existing
-                    .add(GraphWritePlan.existingKey(rec.get("label").asString(), rec.get("id").asObject())));
+            tx.run(query.cypher(), query.parameters()).forEachRemaining(rec -> {
+                if (!rec.get(GraphWritePlan.PRESENT).asBoolean()) {
+                    throw Neo4jExceptionTranslator.concurrentConflict("a related node was deleted concurrently");
+                }
+                existing.add(GraphWritePlan.existingKey(rec.get("label").asString(), rec.get("id").asObject()));
+            });
             plan.markExisting(existing);
         }
         for (GraphWritePlan.Statement statement : plan.writes()) {
             var result = tx.run(statement.cypher(), statement.parameters());
             if (statement.expectedCount() >= 0) {
                 if (result.single().get("count").asLong() < statement.expectedCount()) {
-                    throw new NotFoundRepositoryException(getEntityType().getSimpleName() + " not found");
+                    throw missing(statement);
                 }
             } else {
                 result.consume();
             }
         }
+    }
+
+    private RuntimeException missing(GraphWritePlan.Statement statement) {
+        return statement.missingIsConflict()
+                ? Neo4jExceptionTranslator.concurrentConflict(getEntityType().getSimpleName() + " deleted concurrently")
+                : new NotFoundRepositoryException(getEntityType().getSimpleName() + " not found");
     }
 
     public void delete(T entity) {
