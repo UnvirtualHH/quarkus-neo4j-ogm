@@ -121,7 +121,12 @@ final class PagedCypher {
     }
 
     String contentQuery() {
-        return base + " WITH DISTINCT n RETURN n AS node " + sortClause + " SKIP $skip LIMIT $limit";
+        return contentQuery("RETURN n AS node");
+    }
+
+    /** The page, sorted, returned by {@code returnClause} (which may load relationships: only for the page). */
+    String contentQuery(String returnClause) {
+        return base + " WITH DISTINCT n " + sortClause + " SKIP $skip LIMIT $limit " + returnClause;
     }
 
     Map<String, Object> countParameters() {

@@ -201,19 +201,14 @@ public abstract class Repository<T> {
     public T findById(Object id) {
         try {
             return inReadTx(tx -> {
-                var result = tx.run(
-                        "MATCH (n:" + label + " {" + idProperty() + ": $id}) RETURN n AS node",
+                List<T> entities = readWithRelations(tx,
+                        "MATCH (n:" + label + " {" + idProperty() + ": $id}) " + returnNodes(),
                         Values.parameters("id", convertId(id)));
-
-                if (!result.hasNext()) {
+                if (entities.isEmpty()) {
                     throw new NotFoundRepositoryException(
                             getEntityType().getSimpleName() + " not found");
                 }
-
-                Record rec = result.next();
-                T entity = entityMapper.map(rec, resolveAlias(rec));
-                loadRelations(List.of(entity), tx);
-                return entity;
+                return entities.getFirst();
             });
         } finally {
             resetVisitor();
@@ -222,20 +217,9 @@ public abstract class Repository<T> {
 
     public Optional<T> findByIdOptional(Object id) {
         try {
-            return inReadTx(tx -> {
-                var result = tx.run(
-                        "MATCH (n:" + label + " {" + idProperty() + ": $id}) RETURN n AS node",
-                        Values.parameters("id", convertId(id)));
-
-                if (!result.hasNext()) {
-                    return Optional.empty();
-                }
-
-                Record rec = result.next();
-                T entity = entityMapper.map(rec, resolveAlias(rec));
-                loadRelations(List.of(entity), tx);
-                return Optional.of(entity);
-            });
+            return inReadTx(tx -> readWithRelations(tx,
+                    "MATCH (n:" + label + " {" + idProperty() + ": $id}) " + returnNodes(),
+                    Values.parameters("id", convertId(id))).stream().findFirst());
         } finally {
             resetVisitor();
         }
@@ -243,15 +227,7 @@ public abstract class Repository<T> {
 
     public List<T> findAll() {
         try {
-            return inReadTx(tx -> {
-                var result = tx.run("MATCH (n:" + label + ") RETURN n AS node");
-                List<T> entities = result.list(rec -> {
-                    String alias = resolveAlias(rec);
-                    return entityMapper.map(rec, alias);
-                });
-                loadRelations(entities, tx);
-                return entities;
-            });
+            return inReadTx(tx -> readWithRelations(tx, "MATCH (n:" + label + ") " + returnNodes(), Values.EmptyMap));
         } finally {
             if (relationVisitor != null)
                 relationVisitor.reset();
@@ -260,18 +236,12 @@ public abstract class Repository<T> {
 
     public List<T> findAll(Pageable pageable, Sortable sortable) {
         // validated before the transaction, so invalid arguments are reported as they are
-        String cypher = "MATCH (n:" + label + ") RETURN n AS node " + sortClause(sortable) + " SKIP $skip LIMIT $limit";
+        // the page first, then the relationships of its entities only
+        String cypher = "MATCH (n:" + label + ") WITH n " + sortClause(sortable) + " SKIP $skip LIMIT $limit "
+                + returnNodes();
         Map<String, Object> parameters = PagedCypher.pageParameters(Map.of(), pageable);
         try {
-            return inReadTx(tx -> {
-                var result = tx.run(cypher, parameters);
-                List<T> entities = result.list(rec -> {
-                    String alias = resolveAlias(rec);
-                    return entityMapper.map(rec, alias);
-                });
-                loadRelations(entities, tx);
-                return entities;
-            });
+            return inReadTx(tx -> readWithRelations(tx, cypher, Values.value(parameters)));
         } finally {
             if (relationVisitor != null)
                 relationVisitor.reset();
@@ -575,9 +545,8 @@ public abstract class Repository<T> {
         try {
             return inReadTx(tx -> {
                 long total = tx.run(query.countQuery(), query.countParameters()).single().get("count").asLong();
-                List<T> entities = tx.run(query.contentQuery(), query.contentParameters())
-                        .list(rec -> entityMapper.map(rec, resolveAlias(rec)));
-                loadRelations(entities, tx);
+                List<T> entities = readWithRelations(tx, query.contentQuery(returnNodes()),
+                        Values.value(query.contentParameters()));
                 return new Paged<>(entities, total, pageable.page(), pageable.size());
             });
         } finally {
@@ -710,6 +679,30 @@ public abstract class Repository<T> {
         if (entities.isEmpty()) {
             return;
         }
+        String tree = relationTree();
+        if (tree != null) {
+            // one query for the trees of all entities, by id
+            Map<Object, Value> trees = new HashMap<>();
+            List<Object> ids = new ArrayList<>();
+            for (T entity : entities) {
+                Object id = entityMapper.getNodeId(entity);
+                if (id != null && trees.putIfAbsent(RelationBatch.key(id), Values.NULL) == null) {
+                    ids.add(convertId(id));
+                }
+            }
+            String cypher = RelationTree.treesById(label, idProperty(), tree);
+            for (List<Object> chunk : RelationBatch.chunks(ids)) {
+                runner.run(cypher, Values.parameters("ids", chunk)).forEachRemaining(
+                        rec -> trees.put(RelationBatch.key(rec.get("__src").asObject()), rec.get(RelationTree.COLUMN)));
+            }
+            List<Value> ordered = new ArrayList<>(entities.size());
+            for (T entity : entities) {
+                Object id = entityMapper.getNodeId(entity);
+                ordered.add(id == null ? Values.NULL : trees.getOrDefault(RelationBatch.key(id), Values.NULL));
+            }
+            RelationTree.load(this, entities, ordered, treeVisit());
+            return; // post-load converters included
+        }
         if (relationLoader != null && relationVisitor != null) {
             RelationBatch.loadBreadthFirst(this, entities, runner);
             return; // post-load converters included
@@ -717,6 +710,83 @@ public abstract class Repository<T> {
         for (T entity : entities) {
             entityMapper.applyPostLoadConverters(entity);
         }
+    }
+
+    /**
+     * Loads the relationships of the given entities level by level (one query per type and traversal depth),
+     * also if they could load in one query with the entities (see {@link RelationTree}): both load the same.
+     * For comparisons in tests and for diagnostics; the find and query methods choose the faster way.
+     *
+     * @param entities entities mapped without relationships, e.g. by {@link #queryWithoutRelations}; mutated
+     * @return the same entities, with their relationships
+     */
+    public List<T> loadRelationsLevelByLevel(List<T> entities) {
+        if (entities.isEmpty() || relationLoader == null || relationVisitor == null) {
+            return entities;
+        }
+        try {
+            inReadTx(tx -> {
+                RelationBatch.loadBreadthFirst(this, entities, tx);
+                return null;
+            });
+            return entities;
+        } finally {
+            resetVisitor();
+        }
+    }
+
+    /**
+     * The relationship tree of {@code n} (see {@link RelationTree}), or {@code null} if the relationships are
+     * loaded level by level.
+     */
+    private String relationTree() {
+        return relationLoader != null && relationVisitor != null ? relationLoader.relationTree() : null;
+    }
+
+    /** The RETURN clause of a query of the entities bound to {@code n}: with their tree if there is one. */
+    private String returnNodes() {
+        String tree = relationTree();
+        return tree == null ? "RETURN n AS node" : "RETURN n AS node, " + tree + " AS " + RelationTree.COLUMN;
+    }
+
+    /**
+     * Runs a query of {@link #returnNodes()} and maps the entities with their relationships: from the trees
+     * returned with them, otherwise loaded.
+     */
+    private List<T> readWithRelations(SimpleQueryRunner runner, String cypher, Value parameters) {
+        List<Record> records = runner.run(cypher, parameters).list();
+        List<T> entities = new ArrayList<>(records.size());
+        List<Value> trees = new ArrayList<>(records.size());
+        for (Record rec : records) {
+            entities.add(entityMapper.map(rec, "node"));
+            if (rec.containsKey(RelationTree.COLUMN)) {
+                trees.add(rec.get(RelationTree.COLUMN));
+            }
+        }
+        if (!entities.isEmpty() && trees.size() == entities.size()) {
+            RelationTree.load(this, entities, trees, treeVisit());
+        } else {
+            loadRelations(entities, runner);
+        }
+        return entities;
+    }
+
+    private RelationTree.Visit treeVisit() {
+        return new RelationTree.Visit() {
+            @Override
+            public boolean visit(Object entity, int depth) {
+                if (!relationVisitor.shouldVisit(entity, depth)) {
+                    return false;
+                }
+                relationVisitor.markVisited(entity);
+                return true;
+            }
+
+            @Override
+            public boolean loads(int depth, int maxDepth) {
+                return relationVisitor.shouldLoadRelationship(depth, maxDepth);
+            }
+        };
     }
 
     /**

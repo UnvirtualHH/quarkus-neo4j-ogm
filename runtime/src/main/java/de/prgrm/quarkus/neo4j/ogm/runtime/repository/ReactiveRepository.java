@@ -13,6 +13,8 @@ import java.util.function.Function;
 import org.jboss.logging.Logger;
 import org.neo4j.driver.Driver;
 import org.neo4j.driver.Record;
+import org.neo4j.driver.Value;
+import org.neo4j.driver.Values;
 import org.neo4j.driver.reactive.ReactiveQueryRunner;
 import org.neo4j.driver.reactive.ReactiveResult;
 import org.neo4j.driver.reactive.ReactiveSession;
@@ -153,7 +155,7 @@ public abstract class ReactiveRepository<T> {
     }
 
     public Uni<Optional<T>> findByIdOptional(ReactiveTxContext ctx, Object id) {
-        return readList(ctx, () -> matchById() + "RETURN n AS node", () -> idParameter(id), true)
+        return readList(ctx, () -> matchById() + returnNodes(), () -> idParameter(id), true)
                 .map(list -> list.isEmpty() ? Optional.<T> empty() : Optional.of(list.getFirst()));
     }
 
@@ -162,7 +164,7 @@ public abstract class ReactiveRepository<T> {
     }
 
     public Multi<T> findAll(ReactiveTxContext ctx) {
-        return toMulti(readList(ctx, () -> "MATCH (n:" + label + ") RETURN n AS node", Map::of, true));
+        return toMulti(readList(ctx, () -> "MATCH (n:" + label + ") " + returnNodes(), Map::of, true));
     }
 
     public Multi<T> findAll(Pageable pageable, Sortable sortable) {
@@ -171,7 +173,9 @@ public abstract class ReactiveRepository<T> {
 
     public Multi<T> findAll(ReactiveTxContext ctx, Pageable pageable, Sortable sortable) {
         return toMulti(readList(ctx,
-                () -> "MATCH (n:" + label + ") RETURN n AS node " + sortClause(sortable) + " SKIP $skip LIMIT $limit",
+                // the page first, then the relationships of its entities only
+                () -> "MATCH (n:" + label + ") WITH n " + sortClause(sortable) + " SKIP $skip LIMIT $limit "
+                        + returnNodes(),
                 () -> pageParameters(Map.of(), pageable), true));
     }
 
@@ -296,9 +300,8 @@ public abstract class ReactiveRepository<T> {
             PagedCypher query = queries.get();
             return inRead(ctx, tx -> records(tx, query.countQuery(), query.countParameters())
                     .map(rows -> rows.getFirst().get("count").asLong())
-                    .chain(total -> records(tx, query.contentQuery(), query.contentParameters())
-                            .map(this::mapAll)
-                            .chain(content -> loadRelations(tx, content))
+                    .chain(total -> records(tx, query.contentQuery(returnNodes()), query.contentParameters())
+                            .chain(rows -> withRelations(tx, rows))
                             .map(content -> new Paged<>(content, total, pageable.page(), pageable.size()))));
         });
     }
@@ -620,6 +623,34 @@ public abstract class ReactiveRepository<T> {
         if (entities.isEmpty()) {
             return Uni.createFrom().item(entities);
         }
+        String tree = relationTree();
+        if (tree != null) {
+            // one query for the trees of all entities, by id
+            Map<Object, Value> trees = new HashMap<>();
+            List<Object> ids = new ArrayList<>();
+            for (T entity : entities) {
+                Object id = entityMapper.getNodeId(entity);
+                if (id != null && trees.putIfAbsent(RelationBatch.key(id), Values.NULL) == null) {
+                    ids.add(convertId(id));
+                }
+            }
+            String cypher = RelationTree.treesById(label, idProperty(), tree);
+            return Multi.createFrom().iterable(RelationBatch.chunks(ids))
+                    .onItem().transformToUniAndConcatenate(chunk -> records(tx, cypher, Map.of("ids", chunk)))
+                    .invoke(rows -> rows.forEach(rec -> trees.put(RelationBatch.key(rec.get("__src").asObject()),
+                            rec.get(RelationTree.COLUMN))))
+                    .collect().last()
+                    .map(ignored -> {
+                        List<Value> ordered = new ArrayList<>(entities.size());
+                        for (T entity : entities) {
+                            Object id = entityMapper.getNodeId(entity);
+                            ordered.add(id == null ? Values.NULL
+                                    : trees.getOrDefault(RelationBatch.key(id), Values.NULL));
+                        }
+                        RelationTree.load(this, entities, ordered, treeVisit());
+                        return entities; // post-load converters included
+                    });
+        }
         if (relationLoader != null && relationVisitor != null) {
             ReactiveRelationVisitor.VisitorContext context = relationVisitor.newContext();
             context.runner = tx;
@@ -708,8 +739,7 @@ public abstract class ReactiveRepository<T> {
             String query = cypher.get();
             Map<String, Object> params = parameters.get();
             Function<ReactiveQueryRunner, Uni<List<T>>> work = tx -> records(tx, query, params)
-                    .map(this::mapAll)
-                    .chain(entities -> loadRelations(tx, entities));
+                    .chain(rows -> withRelations(tx, rows));
             return readOnly ? inRead(ctx, work) : inWrite(ctx, work);
         });
     }
@@ -770,6 +800,52 @@ public abstract class ReactiveRepository<T> {
                 .onItem().transformToUniAndConcatenate(result -> Uni.createFrom().publisher(result.consume()))
                 .collect().last()
                 .replaceWithVoid();
+    }
+
+    /**
+     * The relationship tree of {@code n} (see {@link RelationTree}), or {@code null} if the relationships are
+     * loaded level by level.
+     */
+    private String relationTree() {
+        return relationLoader != null && relationVisitor != null ? relationLoader.relationTree() : null;
+    }
+
+    /** The RETURN clause of a query of the entities bound to {@code n}: with their tree if there is one. */
+    private String returnNodes() {
+        String tree = relationTree();
+        return tree == null ? "RETURN n AS node" : "RETURN n AS node, " + tree + " AS " + RelationTree.COLUMN;
+    }
+
+    /**
+     * Maps the rows of a query of the entities with their relationships: from the trees returned with them
+     * (see {@link #returnNodes()}), otherwise loaded.
+     */
+    private Uni<List<T>> withRelations(ReactiveQueryRunner tx, List<Record> rows) {
+        List<T> entities = mapAll(rows);
+        if (entities.isEmpty() || !rows.getFirst().containsKey(RelationTree.COLUMN)) {
+            return loadRelations(tx, entities);
+        }
+        List<Value> trees = new ArrayList<>(rows.size());
+        for (Record rec : rows) {
+            trees.add(rec.get(RelationTree.COLUMN));
+        }
+        RelationTree.load(this, entities, trees, treeVisit());
+        return Uni.createFrom().item(entities); // post-load converters included
+    }
+
+    private RelationTree.Visit treeVisit() {
+        ReactiveRelationVisitor.VisitorContext context = relationVisitor.newContext();
+        return new RelationTree.Visit() {
+            @Override
+            public boolean visit(Object entity, int depth) {
+                return relationVisitor.visit(entity, depth, context);
+            }
+
+            @Override
+            public boolean loads(int depth, int maxDepth) {
+                return relationVisitor.allowsRelationship(depth, maxDepth, context);
+            }
+        };
     }
 
     private List<T> mapAll(List<Record> records) {

@@ -348,8 +348,12 @@ personRepository.update(loaded);          // bob and carol themselves are not mo
 
 ### Relationship Loading
 
-Finds and queries load relationships breadth-first, in the same transaction as the query: level by level,
-with one batched query per entity type and level covering all its relationship fields. Each `@Relationship` field is
+Finds and queries load relationships in the same transaction as the query. If the types reachable through the
+relationships form no cycle, the annotation processor generates one nested projection for all of them, so
+`findById`, `findAll` and the paged finds load the entities with all their relationships in **one query** (a query
+of your own needs one more, for all its entities). Otherwise the relationships load breadth-first, level by level,
+with one batched query per entity type and level covering all its relationship fields. Both load the same graph.
+Each `@Relationship` field is
 loaded up to `maxDepth` levels from the root (default `3`; `0` disables loading of the field), and never
 deeper than 5 levels overall. An entity reached on several paths is expanded once, on its shortest path from a
 root (cycle detection); occurrences on longer paths are separate instances carrying only its properties, so
@@ -826,6 +830,9 @@ mvn verify -pl integration-tests -Dneo4j.image=neo4j:2026 \
   the same time, the result must be explained by some serial order in the model (a failing round is
   minimized to the fewest actions that still fail); many reads at the same time must match the model; reads
   during writes must not fail. Replay with `-Dconcurrency.seed=<seed>`, more with `-Dconcurrency.rounds=600`.
+- **Relationship trees** (`it.relationship.RelationTreeTest`): random graphs of an acyclic model with every
+  relationship kind; every way to read them must load exactly what the level-by-level load loads, structure
+  and shared objects. Replay with `-Dtree.seed=<seed>`.
 - **Benchmark** (`it.bench`, off by default): the OGM against hand-written driver code with the same result;
   writes the table to `integration-tests/target/benchmark-results.md`:
 
@@ -872,8 +879,11 @@ quarkus-neo4j-ogm-processor (annotation processor, compile time)
 ### Loading
 
 1. **Map**: the nodes of the query are mapped by the generated mapper.
-2. **Load relationships**: breadth-first, in the same transaction, with depth limits and cycle detection: per
-   level, one batched query per entity type covering all its relationship fields (`UNION ALL`).
+2. **Load relationships**: in the same transaction, with depth limits and cycle detection. If the related types
+   form no cycle, from a *relationship tree* returned with the entities: a nested projection (one pattern
+   comprehension per relationship field and depth) generated at build time, assigned in memory exactly as the
+   breadth-first load assigns it. Otherwise breadth-first: per level, one batched query per entity type covering
+   all its relationship fields (`UNION ALL`).
 3. **Context-aware conversion**: `toEntityAttribute(value, entity)` is called after the relationships were
    loaded.
 
@@ -893,9 +903,12 @@ quarkus-neo4j-ogm-processor (annotation processor, compile time)
 2. **Write in batches**: `createAll`, `createAllBatch` and `mergeAllBatch` use a constant number of statements.
 3. **Limit relationship loading** with `maxDepth` or `mode = PERSIST_ONLY`; every level multiplies the
    loaded graph.
-4. **Keep id constraints on** (or create them yourself) so lookups by id use an index.
-5. **Prefer exact filter operators** (`EQ`, `IN`, ranges): the case-insensitive ones cannot use a plain index.
-6. **Write custom Cypher** (`@Query`, `query`, `execute`) for complex reads and bulk updates.
+4. **Avoid cycles of relationship types in hot reads**: without one, relationships load with their entities in
+   one query; a cycle (also a back reference, e.g. `Customer.orders` next to `Order.customer`) makes them load
+   level by level, one query per level. A back reference that is only written can be `PERSIST_ONLY`.
+5. **Keep id constraints on** (or create them yourself) so lookups by id use an index.
+6. **Prefer exact filter operators** (`EQ`, `IN`, ranges): the case-insensitive ones cannot use a plain index.
+7. **Write custom Cypher** (`@Query`, `query`, `execute`) for complex reads and bulk updates.
 
 ## Troubleshooting
 
