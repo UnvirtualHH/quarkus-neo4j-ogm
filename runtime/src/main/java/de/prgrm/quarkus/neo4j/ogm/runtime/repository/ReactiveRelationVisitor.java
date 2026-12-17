@@ -4,10 +4,12 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
 import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 
 import org.jboss.logging.Logger;
 
+import de.prgrm.quarkus.neo4j.ogm.runtime.config.Neo4jOgmConfig;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.EntityMapper;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.EntityMapperRegistry;
 import io.smallrye.mutiny.Uni;
@@ -28,6 +30,28 @@ public class ReactiveRelationVisitor {
      */
     @Inject
     EntityMapperRegistry mapperRegistry;
+
+    /**
+     * The configuration; {@code null} when the visitor is created outside CDI.
+     */
+    @Inject
+    Instance<Neo4jOgmConfig> config;
+
+    /**
+     * Whether relationships may load in one query with their entities
+     * ({@code quarkus.neo4j-ogm.load-relationships-in-one-query}, default true).
+     */
+    public boolean loadsRelationshipsInOneQuery() {
+        Boolean inOneQuery = loadsInOneQuery;
+        if (inOneQuery == null) {
+            // runtime configuration does not change: read once, not on every load
+            inOneQuery = config == null || !config.isResolvable() || config.get().loadRelationshipsInOneQuery();
+            loadsInOneQuery = inOneQuery;
+        }
+        return inOneQuery;
+    }
+
+    private volatile Boolean loadsInOneQuery;
 
     public ReactiveRelationVisitor() {
     }

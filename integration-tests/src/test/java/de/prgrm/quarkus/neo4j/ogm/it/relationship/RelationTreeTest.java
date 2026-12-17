@@ -63,6 +63,8 @@ class RelationTreeTest {
     @Test
     void theModelLoadsInOneQuery() {
         assertNotNull(as.getRelationLoader().relationTree(), "TreeA's relationships form a tree");
+        assertTrue(as.loadsRelationshipsInOneQuery(), "on by default");
+        assertTrue(reactiveAs.loadsRelationshipsInOneQuery());
         assertNotNull(bs.getRelationLoader().relationTree());
         assertNull(as.getRelationLoader().relationTree().contains("TreeA") ? "" : null,
                 "the tree of A does not return to A");
