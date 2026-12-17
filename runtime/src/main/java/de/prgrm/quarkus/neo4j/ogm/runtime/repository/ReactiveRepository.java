@@ -807,7 +807,17 @@ public abstract class ReactiveRepository<T> {
      * loaded level by level.
      */
     private String relationTree() {
-        return relationLoader != null && relationVisitor != null ? relationLoader.relationTree() : null;
+        return loadsRelationshipsInOneQuery() ? relationLoader.relationTree() : null;
+    }
+
+    /**
+     * Whether this repository loads relationships in one query with its entities: the model allows it (see
+     * {@link ReactiveRelationLoader#relationTree()}) and {@code quarkus.neo4j-ogm.load-relationships-in-one-query}
+     * is not disabled. Otherwise they load level by level, one query per traversal depth.
+     */
+    public boolean loadsRelationshipsInOneQuery() {
+        return relationLoader != null && relationVisitor != null && relationVisitor.loadsRelationshipsInOneQuery()
+                && relationLoader.relationTree() != null;
     }
 
     /** The RETURN clause of a query of the entities bound to {@code n}: with their tree if there is one. */

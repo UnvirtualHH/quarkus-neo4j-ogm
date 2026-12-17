@@ -34,5 +34,28 @@ endif::add-copy-button-to-env-var[]
 |boolean
 |`+++true+++`
 
+a| [[quarkus-neo4j-ogm_quarkus-neo4j-ogm-load-relationships-in-one-query]] [.property-path]##link:#quarkus-neo4j-ogm_quarkus-neo4j-ogm-load-relationships-in-one-query[`+++quarkus.neo4j-ogm.load-relationships-in-one-query+++`]##
+ifdef::add-copy-button-to-config-props[]
+config_property_copy_button:+++quarkus.neo4j-ogm.load-relationships-in-one-query+++[]
+endif::add-copy-button-to-config-props[]
+
+
+[.description]
+--
+Whether relationships load in one query with their entities where the model allows it (the types reachable through the relationships form no cycle): `findById`, `findAll` and the paged finds then need one query, a query of your own one more. Disabled, relationships load level by level, one query per traversal depth; both load the same.
+
+The single query returns an entity reached on several paths once per path, the level-by-level queries once per depth: if many loaded entities share large related subgraphs (e.g. a `findAll` of thousands of entities that all reach the same deep graph), loading level by level can be faster.
+
+
+ifdef::add-copy-button-to-env-var[]
+Environment variable: env_var_with_copy_button:+++QUARKUS_NEO4J_OGM_LOAD_RELATIONSHIPS_IN_ONE_QUERY+++[]
+endif::add-copy-button-to-env-var[]
+ifndef::add-copy-button-to-env-var[]
+Environment variable: `+++QUARKUS_NEO4J_OGM_LOAD_RELATIONSHIPS_IN_ONE_QUERY+++`
+endif::add-copy-button-to-env-var[]
+--
+|boolean
+|`+++true+++`
+
 |===
 

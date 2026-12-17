@@ -111,6 +111,19 @@ quarkus.neo4j.pool.connection-acquisition-timeout=60s
 
 For production settings see [Production Security](#production-security).
 
+#### Loading relationships in one query
+
+```properties
+# default: true
+quarkus.neo4j-ogm.load-relationships-in-one-query=true
+```
+
+Where the model allows it, relationships load in one query with their entities (see
+[Relationship Loading](#relationship-loading)). Set it to `false` to load them level by level everywhere, e.g. if
+many loaded entities share large related subgraphs: the single query returns such a subgraph once per path that
+reaches it, the level-by-level queries once per depth. Both load the same. `loadsRelationshipsInOneQuery()` of a
+repository tells which way it loads.
+
 #### Unique constraints on entity ids
 
 ```properties
@@ -352,7 +365,9 @@ Finds and queries load relationships in the same transaction as the query. If th
 relationships form no cycle, the annotation processor generates one nested projection for all of them, so
 `findById`, `findAll` and the paged finds load the entities with all their relationships in **one query** (a query
 of your own needs one more, for all its entities). Otherwise the relationships load breadth-first, level by level,
-with one batched query per entity type and level covering all its relationship fields. Both load the same graph.
+with one batched query per entity type and level covering all its relationship fields. Both load the same graph;
+`quarkus.neo4j-ogm.load-relationships-in-one-query=false` switches to level by level everywhere (see
+[Configuration](#loading-relationships-in-one-query)).
 Each `@Relationship` field is
 loaded up to `maxDepth` levels from the root (default `3`; `0` disables loading of the field), and never
 deeper than 5 levels overall. An entity reached on several paths is expanded once, on its shortest path from a

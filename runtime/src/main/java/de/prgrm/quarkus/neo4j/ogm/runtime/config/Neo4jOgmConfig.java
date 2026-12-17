@@ -28,4 +28,17 @@ public interface Neo4jOgmConfig {
      */
     @WithDefault("true")
     boolean createIdConstraints();
+
+    /**
+     * Whether relationships load in one query with their entities where the model allows it (the types reachable
+     * through the relationships form no cycle): {@code findById}, {@code findAll} and the paged finds then need one
+     * query, a query of your own one more. Disabled, relationships load level by level, one query per traversal
+     * depth; both load the same.
+     * <p>
+     * The single query returns an entity reached on several paths once per path, the level-by-level queries once
+     * per depth: if many loaded entities share large related subgraphs (e.g. a {@code findAll} of thousands of
+     * entities that all reach the same deep graph), loading level by level can be faster.
+     */
+    @WithDefault("true")
+    boolean loadRelationshipsInOneQuery();
 }
