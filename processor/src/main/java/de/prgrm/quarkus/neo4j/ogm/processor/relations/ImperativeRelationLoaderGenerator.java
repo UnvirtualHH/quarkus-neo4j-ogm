@@ -32,7 +32,9 @@ public class ImperativeRelationLoaderGenerator extends AbstractRelationLoaderGen
         ClassName entity = ClassName.get(entityType);
 
         TypeSpec.Builder classBuilder = buildClassBase(loaderClassName, entity);
-        classBuilder.addMethod(buildLoader(entity, relationFields(entityType, processingEnv)));
+        List<RelationField> fields = relationFields(entityType, processingEnv);
+        classBuilder.addMethod(buildLoader(entity, fields));
+        addTreeMethods(classBuilder, entity, entityType, fields, "registry.getRepository($T.class)", processingEnv);
 
         try {
             JavaFile.builder(packageName, classBuilder.build())

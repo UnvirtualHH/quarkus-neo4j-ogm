@@ -171,7 +171,7 @@ public final class RelationBatch {
 
     /** Deepest first, so that a context-aware converter sees converted related entities. */
     @SuppressWarnings({ "unchecked", "rawtypes" })
-    private static void applyPostLoadConverters(List<Pending> loaded) {
+    static void applyPostLoadConverters(List<Pending> loaded) {
         for (int i = loaded.size() - 1; i >= 0; i--) {
             Pending level = loaded.get(i);
             var mapper = level.repository() instanceof Repository<?> blocking

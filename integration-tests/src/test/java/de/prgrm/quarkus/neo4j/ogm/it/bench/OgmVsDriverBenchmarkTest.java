@@ -190,6 +190,9 @@ public class OgmVsDriverBenchmarkTest {
         // ---------------------------------------------------------------- updates
         List<BenchOrder> loaded = new ArrayList<>();
         ids.stream().distinct().forEach(id -> loaded.add(orders.findById(id)));
+        // every iteration starts from the loaded products, as the driver's iterations start from the reset graph
+        Map<String, List<BenchProduct>> loadedItems = new HashMap<>();
+        loaded.forEach(o -> loadedItems.put(o.getId(), List.copyOf(o.getItems())));
         Runnable resetItems = this::resetItems;
         compare(loaded.size() + "x update (properties + swap 1 of " + ITEMS + " products), one tx each", resetItems,
                 () -> {
@@ -213,7 +216,7 @@ public class OgmVsDriverBenchmarkTest {
                     for (BenchOrder o : loaded) {
                         int i = Integer.parseInt(o.getId().substring(2));
                         o.setStatus("SHIPPED");
-                        List<BenchProduct> items = new ArrayList<>(o.getItems());
+                        List<BenchProduct> items = new ArrayList<>(loadedItems.get(o.getId()));
                         String removed = itemIds(i, false).getFirst();
                         items.removeIf(p -> p.getId().equals(removed));
                         items.add(new BenchProduct(itemIds(i, true).getFirst()));
@@ -419,7 +422,8 @@ public class OgmVsDriverBenchmarkTest {
 
     private String serverVersion() {
         try (Session s = driver.session()) {
-            Record r = s.run("CALL dbms.components() YIELD versions RETURN versions[0] AS v").single();
+            Record r = s.run("CALL dbms.components() YIELD name, versions WHERE name = 'Neo4j Kernel' "
+                    + "RETURN versions[0] AS v").single();
             return r.get("v").asString();
         }
     }

@@ -35,7 +35,10 @@ public class ReactiveRelationLoaderGenerator extends AbstractRelationLoaderGener
         ClassName entity = ClassName.get(entityType);
 
         TypeSpec.Builder classBuilder = buildClassBase(loaderClassName, entity);
-        classBuilder.addMethod(buildLoader(entity, relationFields(entityType, processingEnv)));
+        List<RelationField> fields = relationFields(entityType, processingEnv);
+        classBuilder.addMethod(buildLoader(entity, fields));
+        addTreeMethods(classBuilder, entity, entityType, fields, "reactiveRegistry.getReactiveRepository($T.class)",
+                processingEnv);
 
         try {
             JavaFile.builder(packageName, classBuilder.build())
