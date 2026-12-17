@@ -46,7 +46,9 @@ loaders are generated at compile time by an annotation processor; the extension 
 - **Java**: 21 or higher
 - **Maven**: 3.8.6 or higher
 - **Quarkus**: 4.x (for Quarkus 3.x use the 1.0.x line)
-- **Neo4j**: 5.x
+- **Neo4j**: 4.4, 5.x, 2025.x or 2026.x, also with Cypher 25 as the default
+  language. Every version is tested in CI (see [Test Suites](#test-suites-of-the-integration-tests)).
+  Neo4j 4.4 is out of support by Neo4j: it still works, but use a current version.
 
 ### Installation
 
@@ -796,6 +798,16 @@ The project is compiled for Java 21 (the Quarkus 4 baseline) and builds on any n
 
 ### Test Suites of the Integration Tests
 
+All suites run against Neo4j 5.26 by default; CI also runs them against 4.4, 2025.x and the latest release,
+once with Cypher 25 as the database's default language. Choose the server with `-Dneo4j.image`:
+
+```bash
+mvn verify -pl integration-tests -Dneo4j.image=neo4j:2026
+# with Cypher 25 as the default language
+mvn verify -pl integration-tests -Dneo4j.image=neo4j:2026 \
+    -Dquarkus.neo4j.devservices.additional-env.NEO4J_db_query_default__language=CYPHER_25
+```
+
 - **Graph of the Gods** (`it.gods`): traversals, cycles, every relationship direction, updates, unlinks and
   deletes on a fixed graph; every write is checked against a snapshot of the whole graph.
 - **Model-based tests** (`it.modelbased`): random sequences of saves, updates, deletes, queries and
@@ -929,7 +941,8 @@ Contributions are welcome! Please follow these steps:
 
 - Java 21 or newer
 - Maven 3.8.6+
-- Docker (for the integration tests, which use Neo4j 5 via Dev Services)
+- Docker (for the integration tests, which start Neo4j 5.26 via Dev Services; see
+  [Test Suites](#test-suites-of-the-integration-tests) for other versions)
 
 ### Code Standards
 
