@@ -887,7 +887,13 @@ mvn -B clean verify central-publishing:publish -Prelease
 - set the release version (no `-SNAPSHOT`) in all POMs;
 - configure the Central Portal token for the server id `central` in `~/.m2/settings.xml` and have a GPG key
   available;
-- note that `autoPublish` is enabled: a successful run publishes the release, which cannot be undone.
+- note that `autoPublish` is enabled: a successful run publishes the release, which cannot be undone. A run that
+  uploaded ends with `Deployment ... has been PUBLISHED`; without that line nothing reached Central.
+
+To check what would be published, add `-DskipUpload=true` (and `-Dgpg.skip` to skip signing): the bundle is then
+left at `target/central-publishing/central-bundle.zip`. Modules that are not published set the property
+`skipPublishing`; do not declare the publish plugin in a module, since the plugin keeps its work directories in the
+first module that declares it and empties them there.
 
 The `integration-tests` and `docs` modules are built but not published.
 

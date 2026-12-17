@@ -17,6 +17,9 @@
 
     <properties>
         <maven.deploy.skip>true</maven.deploy.skip>
+        <!-- Never published to Maven Central. A property, not a plugin declaration: the publish plugin keeps its
+             work directories in the first module that declares it and empties them there. -->
+        <skipPublishing>true</skipPublishing>
         <skipITs>false</skipITs>
         <jqwik.version>1.10.2</jqwik.version>
         <!-- The Neo4j server the tests run against (Dev Services), e.g. -Dneo4j.image=neo4j:2026 -->
@@ -66,14 +69,6 @@
 
     <build>
         <plugins>
-            <!-- Test/docs module: never published to Maven Central -->
-            <plugin>
-                <groupId>org.sonatype.central</groupId>
-                <artifactId>central-publishing-maven-plugin</artifactId>
-                <configuration>
-                    <skipPublishing>true</skipPublishing>
-                </configuration>
-            </plugin>
             <!-- Build the Quarkus app -->
             <plugin>
                 <groupId>io.quarkus</groupId>
