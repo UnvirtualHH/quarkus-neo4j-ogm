@@ -39,7 +39,19 @@ import de.prgrm.quarkus.neo4j.ogm.runtime.repository.util.CypherIdentifier;
  * Execution within one transaction: while {@link #existenceQuery()} returns a statement, run it and pass the
  * keys of the nodes it found to {@link #markExisting(Set)} (one round trip per level of new related nodes,
  * usually one in all); then run {@link #writes()} in order. The writes are packed into as few statements as
- * possible: typically one for a single entity with all its relationships.
+ * possible: typically one for a single entity with all its relationships. If the transaction is retried,
+ * {@link #restart()} the plan first.
+ *
+ * <p>
+ * Concurrent saves are serializable as far as the database allows it with the unique constraint on the id:
+ * <ul>
+ * <li>{@link #existenceQuery()} creates the missing related nodes ({@code MERGE}) instead of only looking for
+ * them, so two transactions cannot both take a node for new; the second waits for the first and then finds
+ * it. It locks the related nodes that exist, so they cannot be deleted before they are linked (the link
+ * would silently be missing).</li>
+ * <li>The roots are written first, which locks them: a concurrent save of the same root waits before it reads
+ * the edges it reconciles.</li>
+ * </ul>
  */
 public final class GraphWritePlan {
 
@@ -54,8 +66,18 @@ public final class GraphWritePlan {
      * A statement to run. If {@code expectedCount} is not negative, the statement returns one row with a
      * column {@code count} that must equal it (used to detect missing nodes on update).
      */
-    public record Statement(String cypher, Map<String, Object> parameters, long expectedCount) {
+    public record Statement(String cypher, Map<String, Object> parameters, long expectedCount,
+            boolean missingIsConflict) {
     }
+
+    /**
+     * Column of {@link #existenceQuery()}: whether a node it found still exists once locked. If not, a
+     * concurrent transaction deleted it meanwhile: a conflict, the transaction must be retried.
+     */
+    public static final String PRESENT = "present";
+
+    /** Marks the nodes {@link #existenceQuery()} created, within its statement only. */
+    static final String CREATED_MARKER = "`__ogm_created`";
 
     /** Rows per UNWIND part; larger batches are split into several parts. */
     static final int MAX_ROWS_PER_STATEMENT = 1000;
@@ -118,10 +140,19 @@ public final class GraphWritePlan {
             NodeRef ref = new NodeRef(rootLabel, rootIdProperty, id, data);
             plan.roots.putIfAbsent(ref.key(), ref);
         }
-        if (withRelationships) {
-            plan.frontier = plan.unseenTargets(plan.roots.values());
-        }
+        plan.restart();
         return plan;
+    }
+
+    /**
+     * Forgets what the database told so far ({@link #markExisting(Set)}): call at the start of every attempt
+     * of the transaction, as a retried one must check the database again. Validation (missing ids) happens
+     * when the plan is made, before any transaction.
+     */
+    public void restart() {
+        seen.clear();
+        created.clear();
+        frontier = withRelationships ? unseenTargets(roots.values()) : List.of();
     }
 
     /**
@@ -172,37 +203,53 @@ public final class GraphWritePlan {
     }
 
     /**
-     * The query returning, in columns {@code label} and {@code id}, which of the related nodes not checked yet
-     * exist (one part per label); {@code null} once all are known.
+     * The query creating the related nodes not checked yet that do not exist, and returning, in columns
+     * {@code label} and {@code id}, those that did (one part per label); {@code null} once all are known.
+     * <p>
+     * It creates rather than reads: with the unique constraint on the id, {@code MERGE} locks the id, so a
+     * node a concurrent transaction is creating is waited for and found, never taken for new by both. Whether
+     * {@code MERGE} created a node is told by a marker property, set on creation and removed again in the same
+     * statement. Setting and removing it on every node also write-locks the existing ones until the transaction
+     * ends (neither {@code MERGE} finding a node nor removing an absent property does), so a concurrent delete
+     * waits instead of removing a node between this query and its linking. A delete that held the lock already
+     * is waited for, after which the locked node may be gone without Neo4j reporting it: hence the
+     * {@link #PRESENT} column, read again after locking.
      */
     public Statement existenceQuery() {
         if (frontier.isEmpty()) {
             return null;
         }
-        Map<String, List<Object>> idsByLabel = new LinkedHashMap<>();
+        Map<String, List<Map<String, Object>>> rowsByLabel = new LinkedHashMap<>();
         Map<String, String> idPropertyByLabel = new HashMap<>();
         for (NodeRef ref : frontier) {
-            idsByLabel.computeIfAbsent(ref.label(), l -> new ArrayList<>()).add(ref.id());
+            rowsByLabel.computeIfAbsent(ref.label(), l -> new ArrayList<>()).add(ref.data().getProperties());
             idPropertyByLabel.put(ref.label(), ref.idProperty());
         }
         StringBuilder cypher = new StringBuilder();
         Map<String, Object> parameters = new HashMap<>();
-        idsByLabel.forEach((label, ids) -> {
-            String parameter = "ids" + parameters.size();
+        rowsByLabel.forEach((label, rows) -> {
+            String parameter = "rows" + parameters.size();
+            String idProperty = idPropertyByLabel.get(label);
             if (!cypher.isEmpty()) {
                 cypher.append(" UNION ALL ");
             }
-            cypher.append("UNWIND $").append(parameter).append(" AS id MATCH (n:").append(label).append(" {")
-                    .append(idPropertyByLabel.get(label)).append(": id}) RETURN '").append(label)
-                    .append("' AS label, id");
-            parameters.put(parameter, ids);
+            cypher.append("UNWIND $").append(parameter).append(" AS props MERGE (n:").append(label).append(" {")
+                    .append(idProperty).append(": props.").append(idProperty).append("}) ON CREATE SET n += props, n.")
+                    .append(CREATED_MARKER).append(" = true WITH n, props, n.").append(CREATED_MARKER)
+                    .append(" IS NOT NULL AS created SET n.").append(CREATED_MARKER).append(" = true REMOVE n.")
+                    .append(CREATED_MARKER)
+                    .append(" WITH props, created WHERE NOT created OPTIONAL MATCH (still:").append(label)
+                    .append(" {").append(idProperty).append(": props.").append(idProperty).append("}) RETURN '")
+                    .append(label).append("' AS label, props.").append(idProperty).append(" AS id, still IS NOT NULL AS ")
+                    .append(PRESENT);
+            parameters.put(parameter, rows);
         });
-        return new Statement(cypher.toString(), parameters, -1);
+        return new Statement(cypher.toString(), parameters, -1, false);
     }
 
     /**
-     * Records the result of {@link #existenceQuery()}: the related nodes it did not find are created, and
-     * their own related nodes are checked next.
+     * Records the result of {@link #existenceQuery()}: the related nodes it did not find were created by it;
+     * their relationships are added, and their own related nodes are checked next.
      *
      * @param existing keys ({@link #existingKey(String, Object)}) of the nodes the query found
      */
@@ -233,10 +280,9 @@ public final class GraphWritePlan {
             throw new IllegalStateException("existence of related nodes not checked yet");
         }
         List<Part> parts = new ArrayList<>();
-        if (mode != Mode.UPDATE) {
-            writeRoots(parts);
-        }
-        writeCreatedRelated(created, parts);
+        // First, as writing a node locks it: a concurrent save of the same root waits here, before its edges
+        // are read for reconciliation. (The related nodes to create exist already, see existenceQuery.)
+        writeRoots(parts);
 
         if (withRelationships) {
             // Roots: their edges are reconciled with the fields (new roots have none to delete).
@@ -253,10 +299,12 @@ public final class GraphWritePlan {
             diff.forEach((group, rows) -> parts.addAll(edgeParts(group, rows, reconcile)));
             additions.forEach((group, rows) -> parts.addAll(edgeParts(group, rows, false)));
         }
-        if (mode == Mode.UPDATE) {
-            // Last, as it returns the number of updated roots. The roots exist (or the transaction is rolled
-            // back), so their edges can be written before.
-            writeRoots(parts);
+        if (mode != Mode.CREATE) {
+            // Last, as a counting part ends its statement: the number of roots, which must all exist (else
+            // the transaction is rolled back, edges written before included). Updated roots must exist
+            // before; merged ones are gone only if a concurrent delete held them when they were written (a
+            // write that waited for a delete is not reported failed by Neo4j): a conflict.
+            countRoots(parts);
         }
         return pack(parts);
     }
@@ -273,7 +321,7 @@ public final class GraphWritePlan {
      * are separated by {@code WITH count(*) AS ...}: an aggregation without grouping key always yields one
      * row, so every part runs exactly once, also when the one before matched nothing.
      */
-    private static List<Statement> pack(List<Part> parts) {
+    private List<Statement> pack(List<Part> parts) {
         List<Statement> statements = new ArrayList<>();
         int i = 0;
         while (i < parts.size()) {
@@ -298,7 +346,7 @@ public final class GraphWritePlan {
                 rows += part.rows().size();
                 index++;
             }
-            statements.add(new Statement(cypher.toString(), parameters, expected));
+            statements.add(new Statement(cypher.toString(), parameters, expected, mode == Mode.MERGE));
         }
         return statements;
     }
@@ -323,26 +371,23 @@ public final class GraphWritePlan {
                     + "}) SET n += props";
         };
         for (List<Map<String, Object>> chunk : chunks(batch)) {
-            parts.add(new Part(cypher, chunk, mode == Mode.UPDATE ? "n" : null));
+            parts.add(new Part(cypher, chunk, null));
         }
     }
 
-    private static void writeCreatedRelated(List<NodeRef> created, List<Part> parts) {
-        Map<String, List<Map<String, Object>>> byLabel = new LinkedHashMap<>();
-        Map<String, String> idPropertyByLabel = new HashMap<>();
-        for (NodeRef ref : created) {
-            byLabel.computeIfAbsent(ref.label(), l -> new ArrayList<>()).add(ref.data().getProperties());
-            idPropertyByLabel.put(ref.label(), ref.idProperty());
+    private void countRoots(List<Part> parts) {
+        List<Object> ids = new ArrayList<>(roots.size());
+        String label = null;
+        String idProperty = null;
+        for (NodeRef root : roots.values()) {
+            ids.add(root.id());
+            label = root.label();
+            idProperty = root.idProperty();
         }
-        byLabel.forEach((label, batch) -> {
-            String idProperty = idPropertyByLabel.get(label);
-            // MERGE, not CREATE: a node created concurrently since the existence check is linked, not duplicated
-            String cypher = "UNWIND $rows AS props MERGE (n:" + label + " {" + idProperty + ": props." + idProperty
-                    + "}) ON CREATE SET n += props";
-            for (List<Map<String, Object>> chunk : chunks(batch)) {
-                parts.add(new Part(cypher, chunk, null));
-            }
-        });
+        if (!ids.isEmpty()) {
+            // one part with all ids: a statement has one count
+            parts.add(new Part("UNWIND $rows AS id MATCH (n:" + label + " {" + idProperty + ": id})", ids, "n"));
+        }
     }
 
     private void collectEdges(NodeRef source, Map<EdgeGroup, Map<Object, Set<Object>>> groups, boolean declareAll) {

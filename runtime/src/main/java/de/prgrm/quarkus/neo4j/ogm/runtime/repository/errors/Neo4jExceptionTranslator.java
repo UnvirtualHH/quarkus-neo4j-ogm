@@ -2,6 +2,7 @@ package de.prgrm.quarkus.neo4j.ogm.runtime.repository.errors;
 
 import org.neo4j.driver.exceptions.ClientException;
 import org.neo4j.driver.exceptions.Neo4jException;
+import org.neo4j.driver.exceptions.RetryableException;
 import org.neo4j.driver.exceptions.TransientException;
 
 /**
@@ -22,11 +23,54 @@ public final class Neo4jExceptionTranslator {
     private static final String SYNTAX_ERROR = "Neo.ClientError.Statement.SyntaxError";
     private static final String PARAMETER_MISSING = "Neo.ClientError.Statement.ParameterMissing";
     private static final String SECURITY_UNAUTHORIZED = "Neo.ClientError.Security.Unauthorized";
+    /**
+     * A node or relationship the transaction found was deleted by a concurrent transaction before it was
+     * used: a conflict like a deadlock, not a mistake of the statement.
+     */
+    private static final String ENTITY_NOT_FOUND = "Neo.ClientError.Statement.EntityNotFound";
+
+    /** A conflict with a concurrent transaction, marked so that the driver retries a managed transaction. */
+    private static final class ConcurrentConflict extends RuntimeException implements RetryableException {
+        ConcurrentConflict(Neo4jException cause) {
+            super(cause.getMessage(), cause);
+        }
+
+        ConcurrentConflict(String message) {
+            super(message);
+        }
+    }
+
+    /**
+     * A conflict with a concurrent transaction found by the library itself (e.g. a node it locked was deleted
+     * meanwhile): retried in a managed transaction, else (or once the retries are exhausted) translated to a
+     * {@link TransientRepositoryException}.
+     */
+    public static RuntimeException concurrentConflict(String message) {
+        return new ConcurrentConflict(message);
+    }
+
+    /**
+     * For the work of a managed transaction ({@code executeRead}/{@code executeWrite}): marks a conflict with
+     * a concurrent transaction as retryable, which the driver does not by itself; other failures unchanged.
+     */
+    public static RuntimeException retryableOnConflict(Throwable e) {
+        if (e instanceof Neo4jException neo4j && ENTITY_NOT_FOUND.equals(neo4j.code())) {
+            return new ConcurrentConflict(neo4j);
+        }
+        return e instanceof RuntimeException runtime ? runtime : new RuntimeException(e);
+    }
 
     public static RepositoryException translate(Throwable e, String context) {
         // Already translated (e.g. by an inner operation of a pipeline): keep it, do not nest it again.
         if (e instanceof RepositoryException repositoryException) {
             return repositoryException;
+        }
+        if (e instanceof ConcurrentConflict conflict) {
+            if (conflict.getCause() == null) {
+                return new TransientRepositoryException(buildMessage(context, null) + ": " + conflict.getMessage(),
+                        conflict);
+            }
+            e = conflict.getCause(); // retries exhausted
         }
         // Try to extract Neo4jException from the exception or its cause using class hierarchy
         Neo4jException neo4jEx = extractNeo4jException(e);
@@ -92,6 +136,11 @@ public final class Neo4jExceptionTranslator {
                 || code.contains("ConstraintAlreadyExists")
                 || code.contains("ConstraintWithNameAlreadyExists")) {
             return new ConstraintViolationRepositoryException(message, e);
+        }
+
+        // A conflict with a concurrent transaction: retrying the transaction may succeed
+        if (code.equals(ENTITY_NOT_FOUND)) {
+            return new TransientRepositoryException(message, e);
         }
 
         // Syntax/parameter errors

@@ -522,7 +522,10 @@ public abstract class ReactiveRepository<T> {
                     values.add(convertId(id));
                 }
             }
-            String cypher = "UNWIND $ids AS id MATCH (n:" + label + " {" + idProperty() + ": id}) DETACH DELETE n";
+            // MERGE, not MATCH: it locks every id until the transaction ends, also one that does not exist (whose
+            // node it creates and the same statement deletes again, invisible to others). Otherwise a concurrent
+            // transaction creating several of the nodes could be seen half: the ids are looked up one by one.
+            String cypher = "UNWIND $ids AS id MERGE (n:" + label + " {" + idProperty() + ": id}) DETACH DELETE n";
             return inWrite(ctx, tx -> Multi.createFrom().iterable(RelationBatch.chunks(values))
                     .onItem().transformToUniAndConcatenate(chunk -> consume(tx, cypher, Map.of("ids", chunk)))
                     .collect().last());
@@ -556,10 +559,14 @@ public abstract class ReactiveRepository<T> {
                 data.add(withRelationships ? entityMapper.toDb(entity)
                         : ToDbCycleGuard.propertiesOnly(() -> entityMapper.toDb(entity)));
             }
+            // made (and validated) outside the transaction, restarted by every attempt of it
             GraphWritePlan plan = GraphWritePlan.of(mode, withRelationships, label, idProperty(), data,
                     reactiveRegistry.mappers());
             List<T> result = new ArrayList<>(input);
-            return inWrite(ctx, tx -> execute(tx, plan)).replaceWith(result);
+            return inWrite(ctx, tx -> Uni.createFrom().deferred(() -> {
+                plan.restart();
+                return execute(tx, plan);
+            })).replaceWith(result);
         });
     }
 
@@ -570,8 +577,13 @@ public abstract class ReactiveRepository<T> {
             return records(tx, query.cypher(), query.parameters())
                     .invoke(rows -> {
                         Set<String> existing = new HashSet<>();
-                        rows.forEach(rec -> existing
-                                .add(GraphWritePlan.existingKey(rec.get("label").asString(), rec.get("id").asObject())));
+                        for (var rec : rows) {
+                            if (!rec.get(GraphWritePlan.PRESENT).asBoolean()) {
+                                throw Neo4jExceptionTranslator
+                                        .concurrentConflict("a related node was deleted concurrently");
+                            }
+                            existing.add(GraphWritePlan.existingKey(rec.get("label").asString(), rec.get("id").asObject()));
+                        }
                         plan.markExisting(existing);
                     })
                     .chain(() -> execute(tx, plan));
@@ -582,7 +594,10 @@ public abstract class ReactiveRepository<T> {
                 writes = writes.chain(() -> records(tx, statement.cypher(), statement.parameters())
                         .invoke(rows -> {
                             if (rows.getFirst().get("count").asLong() < statement.expectedCount()) {
-                                throw new NotFoundRepositoryException(getEntityType().getSimpleName() + " not found");
+                                throw statement.missingIsConflict()
+                                        ? Neo4jExceptionTranslator.concurrentConflict(
+                                                getEntityType().getSimpleName() + " deleted concurrently")
+                                        : new NotFoundRepositoryException(getEntityType().getSimpleName() + " not found");
                             }
                         })
                         .replaceWithVoid());
@@ -713,6 +728,10 @@ public abstract class ReactiveRepository<T> {
      * Exceptions are translated outside the callback, otherwise the driver could no longer recognise
      * retryable errors.
      */
+    private static <R> Uni<R> retryableOnConflict(Uni<R> work) {
+        return work.onFailure().transform(Neo4jExceptionTranslator::retryableOnConflict);
+    }
+
     private <R> Uni<R> inTransaction(ReactiveTxContext ctx, Function<ReactiveQueryRunner, Uni<R>> work,
             boolean readOnly) {
         Uni<R> result;
@@ -723,8 +742,8 @@ public abstract class ReactiveRepository<T> {
                     () -> driver.session(ReactiveSession.class,
                             readOnly ? Neo4jSessions.read(driver) : Neo4jSessions.write(driver)),
                     session -> readOnly
-                            ? session.executeRead(tx -> work.apply(tx).toMulti())
-                            : session.executeWrite(tx -> work.apply(tx).toMulti()))
+                            ? session.executeRead(tx -> retryableOnConflict(work.apply(tx)).toMulti())
+                            : session.executeWrite(tx -> retryableOnConflict(work.apply(tx)).toMulti()))
                     .withFinalizer((Function<ReactiveSession, Uni<Void>>) ReactiveRepository::closeSession)
                     // collect, never cancel: cancelling a managed transaction rolls it back
                     .collect().asList()

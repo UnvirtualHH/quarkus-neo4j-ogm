@@ -87,6 +87,16 @@ final class PeerModel {
         return names.keySet();
     }
 
+    /** Names by id ({@code null}: no name). */
+    Map<String, String> nameById() {
+        return java.util.Collections.unmodifiableMap(names);
+    }
+
+    /** Edges as "TYPE from to" (NEAR with its end points ordered). */
+    Set<String> edges() {
+        return java.util.Collections.unmodifiableSet(edges);
+    }
+
     PeerModel copy() {
         PeerModel copy = new PeerModel();
         copy.names.putAll(names);
