@@ -3,6 +3,7 @@ package de.prgrm.quarkus.neo4j.ogm.processor.relations;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import javax.annotation.processing.ProcessingEnvironment;
 import javax.lang.model.element.Modifier;
@@ -94,14 +95,31 @@ public class ImperativeRelationLoaderGenerator extends AbstractRelationLoaderGen
                 .endControlFlow()
                 .addStatement("$T<Object> ids = new $T<>(groups.keySet())", List.class, ArrayList.class);
 
-        for (RelationField field : fields) {
-            // Beyond the depth limit the field is left untouched (null). It must not be set to an empty
-            // collection: on a later update a non-null collection is treated as "managed" and would
-            // detach every existing edge of that relationship.
+        // One query for all fields of this level (UNION ALL), each row tagged with its field index.
+        // Beyond the depth limit a field is left untouched (null). It must not be set to an empty
+        // collection: on a later update a non-null collection is treated as "managed" and would
+        // detach every existing edge of that relationship.
+        builder.addStatement("$T<$T> queries = new $T<>()", List.class, RELATION_QUERY, ArrayList.class);
+        for (int i = 0; i < fields.size(); i++) {
+            RelationField field = fields.get(i);
             builder.addComment("Relation $L (max depth: $L)", field.name(), field.maxDepth())
-                    .beginControlFlow("if (relationVisitor.shouldLoadRelationship(currentDepth, $L))", field.maxDepth())
+                    .addStatement("boolean load$L = relationVisitor.shouldLoadRelationship(currentDepth, $L)", i,
+                            field.maxDepth())
+                    .beginControlFlow("if (load$L)", i)
+                    .addStatement("queries.add(new $T($L, $S, registry.getRepository($T.class).getEntityMapper()))",
+                            RELATION_QUERY, i, field.query(), field.relatedType())
+                    .endControlFlow();
+        }
+        builder.beginControlFlow("if (queries.isEmpty())")
+                .addStatement("return")
+                .endControlFlow()
+                .addStatement("var all = registry.getRepository($T.class).queryRelated(runner, queries, ids)", entity);
+        for (int i = 0; i < fields.size(); i++) {
+            RelationField field = fields.get(i);
+            builder.beginControlFlow("if (load$L)", i)
                     .addStatement("var repository = registry.getRepository($T.class)", field.relatedType())
-                    .addStatement("var related = repository.queryRelated(runner, $S, ids)", field.query())
+                    .addStatement("$T<Object, $T<$T>> related = $T.results(all, $L)", Map.class, List.class,
+                            field.relatedType(), RELATION_BATCH, i)
                     .addCode(assignRelated(field))
                     .addStatement("$T.loadNested(repository, next, currentDepth + 1, runner)", RELATION_BATCH)
                     .endControlFlow();
