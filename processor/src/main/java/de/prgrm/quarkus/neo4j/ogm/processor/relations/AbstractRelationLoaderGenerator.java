@@ -22,17 +22,20 @@ abstract class AbstractRelationLoaderGenerator {
     /**
      * Builds the batch query that fetches the targets of one relationship for many source nodes at once.
      * The sources are matched by their {@code @NodeId} property ({@code $ids}), the targets by their
-     * resolved label. Every row carries the source id as {@code __src} and the target as {@code node}.
-     * Undirected patterns ({@code BOTH}, {@code UNDIRECTED}) return each (source, target) pair once,
-     * even if edges exist in both directions.
+     * resolved label. Every row carries the field index as {@code __f}, the source id as {@code __src} and
+     * the target as {@code node}, so that the queries of all fields of an entity combine into one
+     * {@code UNION ALL} query. Undirected patterns ({@code BOTH}, {@code UNDIRECTED}) return each (source,
+     * target) pair once, even if edges exist in both directions.
      */
-    protected String buildBatchQuery(String sourceLabel, String sourceIdProperty, Direction direction,
-            String relationType, String targetLabel) {
+    protected String buildBatchQuery(int fieldIndex, String sourceLabel, String sourceIdProperty,
+            Direction direction, String relationType, String targetLabel) {
         String left = direction == Direction.INCOMING ? "<-" : "-";
         String right = direction == Direction.OUTGOING ? "->" : "-";
         String distinct = direction == Direction.BOTH || direction == Direction.UNDIRECTED ? "DISTINCT " : "";
-        return String.format("MATCH (n:%s)%s[:%s]%s(m:%s) WHERE n.%s IN $ids RETURN %sn.%s AS __src, m AS node",
-                sourceLabel, left, relationType, right, targetLabel, sourceIdProperty, distinct, sourceIdProperty);
+        return String.format(
+                "MATCH (n:%s)%s[:%s]%s(m:%s) WHERE n.%s IN $ids RETURN %s%d AS __f, n.%s AS __src, m AS node",
+                sourceLabel, left, relationType, right, targetLabel, sourceIdProperty, distinct, fieldIndex,
+                sourceIdProperty);
     }
 
     /**
@@ -62,8 +65,8 @@ abstract class AbstractRelationLoaderGenerator {
             }
             fields.add(new RelationField(rel.name(), MapperUtil.resolveSetterName(rel.field()), rel.kind(),
                     rel.targetClass(), rel.relationship().maxDepth(),
-                    buildBatchQuery(sourceLabel, sourceIdProperty, rel.relationship().direction(), rel.type(),
-                            rel.targetLabel())));
+                    buildBatchQuery(fields.size(), sourceLabel, sourceIdProperty, rel.relationship().direction(),
+                            rel.type(), rel.targetLabel())));
         }
         return fields;
     }
@@ -126,6 +129,9 @@ abstract class AbstractRelationLoaderGenerator {
                 .endControlFlow()
                 .build();
     }
+
+    protected static final ClassName RELATION_QUERY = ClassName.get(
+            "de.prgrm.quarkus.neo4j.ogm.runtime.repository", "RelationBatch", "Query");
 
     protected static final ClassName RELATION_BATCH = ClassName.get("de.prgrm.quarkus.neo4j.ogm.runtime.repository",
             "RelationBatch");

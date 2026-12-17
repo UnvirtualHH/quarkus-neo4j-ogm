@@ -172,8 +172,12 @@ class RelationshipCompileTest extends ProcessorTestSupport {
         Compilation compilation = compile(src);
         assertCompilesCleanly(compilation);
         String loader = generated(compilation, "PeerRelationLoader");
-        assertThat(loader).contains("MATCH (n:Peer)-[:PEER]-(m:Peer) WHERE n.id IN $ids RETURN DISTINCT n.id AS __src");
-        assertThat(loader).contains("MATCH (n:Peer)-[:LINK]-(m:Peer) WHERE n.id IN $ids RETURN DISTINCT n.id AS __src");
-        assertThat(loader).contains("MATCH (n:Peer)-[:NEXT]->(m:Peer) WHERE n.id IN $ids RETURN n.id AS __src");
+        assertThat(loader)
+                .contains("MATCH (n:Peer)-[:PEER]-(m:Peer) WHERE n.id IN $ids RETURN DISTINCT 0 AS __f, n.id AS __src");
+        assertThat(loader)
+                .contains("MATCH (n:Peer)-[:LINK]-(m:Peer) WHERE n.id IN $ids RETURN DISTINCT 1 AS __f, n.id AS __src");
+        assertThat(loader).contains("MATCH (n:Peer)-[:NEXT]->(m:Peer) WHERE n.id IN $ids RETURN 2 AS __f, n.id AS __src");
+        // all fields of a level in one query
+        assertThat(loader).contains("queryRelated(runner, queries, ids)");
     }
 }

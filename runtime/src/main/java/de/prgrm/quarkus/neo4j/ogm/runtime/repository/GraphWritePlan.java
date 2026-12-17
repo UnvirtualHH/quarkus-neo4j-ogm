@@ -1,8 +1,6 @@
 package de.prgrm.quarkus.neo4j.ogm.runtime.repository;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -38,8 +36,10 @@ import de.prgrm.quarkus.neo4j.ogm.runtime.repository.util.CypherIdentifier;
  * </ul>
  *
  * <p>
- * Execution is in two phases within one transaction: {@link #existenceQueries()} finds which related nodes
- * exist, then {@link #writes(Set)} returns the write statements in order.
+ * Execution within one transaction: while {@link #existenceQuery()} returns a statement, run it and pass the
+ * keys of the nodes it found to {@link #markExisting(Set)} (one round trip per level of new related nodes,
+ * usually one in all); then run {@link #writes()} in order. The writes are packed into as few statements as
+ * possible: typically one for a single entity with all its relationships.
  */
 public final class GraphWritePlan {
 
@@ -57,8 +57,11 @@ public final class GraphWritePlan {
     public record Statement(String cypher, Map<String, Object> parameters, long expectedCount) {
     }
 
-    /** Rows per UNWIND statement; larger batches are split into several statements. */
+    /** Rows per UNWIND part; larger batches are split into several parts. */
     static final int MAX_ROWS_PER_STATEMENT = 1000;
+
+    /** Rows packed into one statement (of several UNWIND parts) at most. */
+    static final int MAX_ROWS_PER_PACKED_STATEMENT = 5000;
 
     private record NodeRef(String label, String idProperty, Object id, EntityWithRelations data) {
         String key() {
@@ -78,7 +81,12 @@ public final class GraphWritePlan {
     private final boolean withRelationships;
     private final EntityMapperRegistry mappers;
     private final Map<String, NodeRef> roots = new LinkedHashMap<>();
-    private final Map<String, NodeRef> related = new LinkedHashMap<>();
+    /** Related nodes seen so far (whether existing or not); the first instance seen of a node wins. */
+    private final Map<String, NodeRef> seen = new LinkedHashMap<>();
+    /** Related nodes whose existence is not checked yet. */
+    private List<NodeRef> frontier = List.of();
+    /** Related nodes that do not exist: created, with their relationships added. */
+    private final List<NodeRef> created = new ArrayList<>();
 
     private GraphWritePlan(Mode mode, boolean withRelationships, EntityMapperRegistry mappers) {
         this.mode = mode;
@@ -111,26 +119,29 @@ public final class GraphWritePlan {
             plan.roots.putIfAbsent(ref.key(), ref);
         }
         if (withRelationships) {
-            plan.collectRelated();
+            plan.frontier = plan.unseenTargets(plan.roots.values());
         }
         return plan;
     }
 
-    /** Breadth-first over the relationships of the roots; the first instance seen of a node wins. */
-    private void collectRelated() {
-        Deque<NodeRef> queue = new ArrayDeque<>(roots.values());
-        while (!queue.isEmpty()) {
-            NodeRef source = queue.poll();
+    /**
+     * The not yet seen targets of the relationships of the given nodes. Only roots and created nodes are
+     * expanded: whatever lies behind an existing node is not touched, so it is not created either (it would
+     * end up unconnected).
+     */
+    private List<NodeRef> unseenTargets(Iterable<NodeRef> sources) {
+        List<NodeRef> targets = new ArrayList<>();
+        for (NodeRef source : sources) {
             for (RelationshipData rel : relationships(source)) {
-                EntityWithRelations target = rel.getTarget();
-                NodeRef ref = nodeRef(target);
+                NodeRef ref = nodeRef(rel.getTarget());
                 String key = ref.key();
-                if (!roots.containsKey(key) && !related.containsKey(key)) {
-                    related.put(key, ref);
-                    queue.add(ref);
+                if (!roots.containsKey(key) && !seen.containsKey(key)) {
+                    seen.put(key, ref);
+                    targets.add(ref);
                 }
             }
         }
+        return targets;
     }
 
     /** The persistable relationships of a node that point to an entity. */
@@ -161,49 +172,75 @@ public final class GraphWritePlan {
     }
 
     /**
-     * Queries returning, in a column {@code id}, the ids of the related nodes that already exist. Empty if
-     * nothing is related.
+     * The query returning, in columns {@code label} and {@code id}, which of the related nodes not checked yet
+     * exist (one part per label); {@code null} once all are known.
      */
-    public List<Statement> existenceQueries() {
+    public Statement existenceQuery() {
+        if (frontier.isEmpty()) {
+            return null;
+        }
         Map<String, List<Object>> idsByLabel = new LinkedHashMap<>();
         Map<String, String> idPropertyByLabel = new HashMap<>();
-        for (NodeRef ref : related.values()) {
+        for (NodeRef ref : frontier) {
             idsByLabel.computeIfAbsent(ref.label(), l -> new ArrayList<>()).add(ref.id());
             idPropertyByLabel.put(ref.label(), ref.idProperty());
         }
-        List<Statement> statements = new ArrayList<>();
+        StringBuilder cypher = new StringBuilder();
+        Map<String, Object> parameters = new HashMap<>();
         idsByLabel.forEach((label, ids) -> {
-            String cypher = "UNWIND $ids AS id MATCH (n:" + label + " {" + idPropertyByLabel.get(label)
-                    + ": id}) RETURN '" + label + "' AS label, id";
-            for (List<Object> chunk : chunks(ids)) {
-                statements.add(new Statement(cypher, Map.of("ids", chunk), -1));
+            String parameter = "ids" + parameters.size();
+            if (!cypher.isEmpty()) {
+                cypher.append(" UNION ALL ");
             }
+            cypher.append("UNWIND $").append(parameter).append(" AS id MATCH (n:").append(label).append(" {")
+                    .append(idPropertyByLabel.get(label)).append(": id}) RETURN '").append(label)
+                    .append("' AS label, id");
+            parameters.put(parameter, ids);
         });
-        return statements;
+        return new Statement(cypher.toString(), parameters, -1);
     }
 
     /**
-     * Key of an existing node as reported by {@link #existenceQueries()}, for the set passed to
-     * {@link #writes(Set)}.
+     * Records the result of {@link #existenceQuery()}: the related nodes it did not find are created, and
+     * their own related nodes are checked next.
+     *
+     * @param existing keys ({@link #existingKey(String, Object)}) of the nodes the query found
+     */
+    public void markExisting(Set<String> existing) {
+        List<NodeRef> newlyCreated = new ArrayList<>();
+        for (NodeRef ref : frontier) {
+            if (!existing.contains(ref.key())) {
+                newlyCreated.add(ref);
+            }
+        }
+        created.addAll(newlyCreated);
+        frontier = unseenTargets(newlyCreated);
+    }
+
+    /**
+     * Key of an existing node as reported by {@link #existenceQuery()}, for the set passed to
+     * {@link #markExisting(Set)}.
      */
     public static String existingKey(String label, Object id) {
         return NodeRef.key(label, id);
     }
 
     /**
-     * The write statements, in execution order.
-     *
-     * @param existingRelated keys ({@link #existingKey(String, Object)}) of the related nodes that exist
+     * The write statements, in execution order. Call after {@link #existenceQuery()} returned {@code null}.
      */
-    public List<Statement> writes(Set<String> existingRelated) {
-        List<Statement> statements = new ArrayList<>();
-        writeRoots(statements);
-
-        List<NodeRef> created = createdRelated(existingRelated);
-        writeCreatedRelated(created, statements);
+    public List<Statement> writes() {
+        if (!frontier.isEmpty()) {
+            throw new IllegalStateException("existence of related nodes not checked yet");
+        }
+        List<Part> parts = new ArrayList<>();
+        if (mode != Mode.UPDATE) {
+            writeRoots(parts);
+        }
+        writeCreatedRelated(created, parts);
 
         if (withRelationships) {
-            // Roots: their edges are reconciled with the fields. Created related nodes: edges are added.
+            // Roots: their edges are reconciled with the fields (new roots have none to delete).
+            // Created related nodes: edges are added.
             Map<EdgeGroup, Map<Object, Set<Object>>> diff = new LinkedHashMap<>();
             Map<EdgeGroup, Map<Object, Set<Object>>> additions = new LinkedHashMap<>();
             for (NodeRef root : roots.values()) {
@@ -212,35 +249,61 @@ public final class GraphWritePlan {
             for (NodeRef node : created) {
                 collectEdges(node, additions, false);
             }
-            diff.forEach((group, rows) -> statements.addAll(deleteStatements(group, rows)));
-            diff.forEach((group, rows) -> statements.addAll(mergeStatements(group, rows)));
-            additions.forEach((group, rows) -> statements.addAll(mergeStatements(group, rows)));
+            boolean reconcile = mode != Mode.CREATE;
+            diff.forEach((group, rows) -> parts.addAll(edgeParts(group, rows, reconcile)));
+            additions.forEach((group, rows) -> parts.addAll(edgeParts(group, rows, false)));
+        }
+        if (mode == Mode.UPDATE) {
+            // Last, as it returns the number of updated roots. The roots exist (or the transaction is rolled
+            // back), so their edges can be written before.
+            writeRoots(parts);
+        }
+        return pack(parts);
+    }
+
+    /**
+     * One {@code UNWIND $rows AS ...} part of a statement. A counting part returns the {@code count} of the
+     * rows it matched, which must equal the number of its rows; it ends its statement.
+     */
+    private record Part(String cypher, List<?> rows, String countExpression) {
+    }
+
+    /**
+     * Joins consecutive parts into statements of at most {@link #MAX_ROWS_PER_PACKED_STATEMENT} rows. Parts
+     * are separated by {@code WITH count(*) AS ...}: an aggregation without grouping key always yields one
+     * row, so every part runs exactly once, also when the one before matched nothing.
+     */
+    private static List<Statement> pack(List<Part> parts) {
+        List<Statement> statements = new ArrayList<>();
+        int i = 0;
+        while (i < parts.size()) {
+            StringBuilder cypher = new StringBuilder();
+            Map<String, Object> parameters = new HashMap<>();
+            long expected = -1;
+            int rows = 0;
+            int index = 0;
+            while (i < parts.size() && expected < 0
+                    && (index == 0 || rows + parts.get(i).rows().size() <= MAX_ROWS_PER_PACKED_STATEMENT)) {
+                Part part = parts.get(i++);
+                String parameter = "rows" + index;
+                if (index > 0) {
+                    cypher.append(" WITH count(*) AS __part").append(index).append(' ');
+                }
+                cypher.append(part.cypher().replace("$rows", "$" + parameter));
+                parameters.put(parameter, part.rows());
+                if (part.countExpression() != null) {
+                    cypher.append(" RETURN count(").append(part.countExpression()).append(") AS count");
+                    expected = part.rows().size();
+                }
+                rows += part.rows().size();
+                index++;
+            }
+            statements.add(new Statement(cypher.toString(), parameters, expected));
         }
         return statements;
     }
 
-    /**
-     * The related nodes to create: those that do not exist and are reachable from a root through roots and
-     * other created nodes only. Whatever lies behind an existing node is not touched, so it is not created
-     * either (it would end up unconnected).
-     */
-    private List<NodeRef> createdRelated(Set<String> existingRelated) {
-        Map<String, NodeRef> created = new LinkedHashMap<>();
-        Deque<NodeRef> queue = new ArrayDeque<>(roots.values());
-        while (!queue.isEmpty()) {
-            for (RelationshipData rel : relationships(queue.poll())) {
-                NodeRef target = nodeRef(rel.getTarget());
-                String key = target.key();
-                if (!roots.containsKey(key) && !existingRelated.contains(key) && !created.containsKey(key)) {
-                    created.put(key, target);
-                    queue.add(target);
-                }
-            }
-        }
-        return new ArrayList<>(created.values());
-    }
-
-    private void writeRoots(List<Statement> statements) {
+    private void writeRoots(List<Part> parts) {
         List<Map<String, Object>> batch = new ArrayList<>(roots.size());
         String label = null;
         String idProperty = null;
@@ -253,18 +316,18 @@ public final class GraphWritePlan {
             return;
         }
         String cypher = switch (mode) {
-            case CREATE -> "UNWIND $batch AS props CREATE (n:" + label + ") SET n = props";
-            case UPDATE -> "UNWIND $batch AS props MATCH (n:" + label + " {" + idProperty + ": props." + idProperty
-                    + "}) SET n += props RETURN count(n) AS count";
-            case MERGE -> "UNWIND $batch AS props MERGE (n:" + label + " {" + idProperty + ": props." + idProperty
+            case CREATE -> "UNWIND $rows AS props CREATE (n:" + label + ") SET n = props";
+            case UPDATE -> "UNWIND $rows AS props MATCH (n:" + label + " {" + idProperty + ": props." + idProperty
+                    + "}) SET n += props";
+            case MERGE -> "UNWIND $rows AS props MERGE (n:" + label + " {" + idProperty + ": props." + idProperty
                     + "}) SET n += props";
         };
         for (List<Map<String, Object>> chunk : chunks(batch)) {
-            statements.add(new Statement(cypher, Map.of("batch", chunk), mode == Mode.UPDATE ? chunk.size() : -1));
+            parts.add(new Part(cypher, chunk, mode == Mode.UPDATE ? "n" : null));
         }
     }
 
-    private static void writeCreatedRelated(List<NodeRef> created, List<Statement> statements) {
+    private static void writeCreatedRelated(List<NodeRef> created, List<Part> parts) {
         Map<String, List<Map<String, Object>>> byLabel = new LinkedHashMap<>();
         Map<String, String> idPropertyByLabel = new HashMap<>();
         for (NodeRef ref : created) {
@@ -274,10 +337,10 @@ public final class GraphWritePlan {
         byLabel.forEach((label, batch) -> {
             String idProperty = idPropertyByLabel.get(label);
             // MERGE, not CREATE: a node created concurrently since the existence check is linked, not duplicated
-            String cypher = "UNWIND $batch AS props MERGE (n:" + label + " {" + idProperty + ": props." + idProperty
+            String cypher = "UNWIND $rows AS props MERGE (n:" + label + " {" + idProperty + ": props." + idProperty
                     + "}) ON CREATE SET n += props";
             for (List<Map<String, Object>> chunk : chunks(batch)) {
-                statements.add(new Statement(cypher, Map.of("batch", chunk), -1));
+                parts.add(new Part(cypher, chunk, null));
             }
         });
     }
@@ -310,44 +373,44 @@ public final class GraphWritePlan {
         }
     }
 
-    private static List<Statement> deleteStatements(EdgeGroup g, Map<Object, Set<Object>> rows) {
-        String pattern = switch (g.direction()) {
-            case OUTGOING -> "-[r:" + g.type() + "]->";
-            case INCOMING -> "<-[r:" + g.type() + "]-";
-            case UNDIRECTED, BOTH -> "-[r:" + g.type() + "]-";
-        };
-        String cypher = "UNWIND $rows AS row MATCH (a:" + g.sourceLabel() + " {" + g.sourceIdProperty() + ": row.from})"
-                + pattern + "(b:" + g.targetLabel() + ") WHERE NOT b." + g.targetIdProperty() + " IN row.to DELETE r";
-        return rowStatements(cypher, rows);
-    }
-
-    private static List<Statement> mergeStatements(EdgeGroup g, Map<Object, Set<Object>> rows) {
+    /**
+     * The parts writing the edges of one group: missing edges are merged; with {@code reconcile}, edges to
+     * targets not in the row are deleted first (also for rows with no targets at all).
+     */
+    private static List<Part> edgeParts(EdgeGroup g, Map<Object, Set<Object>> rows, boolean reconcile) {
         String merge = switch (g.direction()) {
             case OUTGOING -> "MERGE (a)-[:" + g.type() + "]->(b)";
             case INCOMING -> "MERGE (a)<-[:" + g.type() + "]-(b)";
             case UNDIRECTED -> "MERGE (a)-[:" + g.type() + "]-(b)";
             case BOTH -> "MERGE (a)-[:" + g.type() + "]->(b) MERGE (a)<-[:" + g.type() + "]-(b)";
         };
-        Map<Object, Set<Object>> nonEmpty = new LinkedHashMap<>();
+        String source = "UNWIND $rows AS row MATCH (a:" + g.sourceLabel() + " {" + g.sourceIdProperty()
+                + ": row.from}) ";
+        String link = "UNWIND row.to AS toId MATCH (b:" + g.targetLabel() + " {" + g.targetIdProperty()
+                + ": toId}) " + merge;
+        String cypher;
+        if (reconcile) {
+            String pattern = switch (g.direction()) {
+                case OUTGOING -> "-[r:" + g.type() + "]->";
+                case INCOMING -> "<-[r:" + g.type() + "]-";
+                case UNDIRECTED, BOTH -> "-[r:" + g.type() + "]-";
+            };
+            cypher = source + "OPTIONAL MATCH (a)" + pattern + "(old:" + g.targetLabel() + ") WHERE NOT old."
+                    + g.targetIdProperty() + " IN row.to DELETE r WITH DISTINCT a, row " + link;
+        } else {
+            cypher = source + link;
+        }
+        List<Map<String, Object>> list = new ArrayList<>(rows.size());
         rows.forEach((from, to) -> {
-            if (!to.isEmpty()) {
-                nonEmpty.put(from, to);
+            if (reconcile || !to.isEmpty()) {
+                list.add(Map.of("from", from, "to", List.copyOf(to)));
             }
         });
-        String cypher = "UNWIND $rows AS row MATCH (a:" + g.sourceLabel() + " {" + g.sourceIdProperty() + ": row.from}) "
-                + "UNWIND row.to AS toId MATCH (b:" + g.targetLabel() + " {" + g.targetIdProperty() + ": toId}) "
-                + merge;
-        return rowStatements(cypher, nonEmpty);
-    }
-
-    private static List<Statement> rowStatements(String cypher, Map<Object, Set<Object>> rows) {
-        List<Map<String, Object>> list = new ArrayList<>(rows.size());
-        rows.forEach((from, to) -> list.add(Map.of("from", from, "to", List.copyOf(to))));
-        List<Statement> statements = new ArrayList<>();
+        List<Part> parts = new ArrayList<>();
         for (List<Map<String, Object>> chunk : chunks(list)) {
-            statements.add(new Statement(cypher, Map.of("rows", chunk), -1));
+            parts.add(new Part(cypher, chunk, null));
         }
-        return statements;
+        return parts;
     }
 
     private static <E> List<List<E>> chunks(List<E> items) {

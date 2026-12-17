@@ -20,6 +20,7 @@ import org.neo4j.driver.reactive.ReactiveSession;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.EntityMapper;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.EntityWithRelations;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.ReactiveRelationLoader;
+import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.ToDbCycleGuard;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.errors.Neo4jExceptionTranslator;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.errors.NotFoundRepositoryException;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.util.CypherIdentifier;
@@ -551,7 +552,9 @@ public abstract class ReactiveRepository<T> {
             }
             List<EntityWithRelations> data = new ArrayList<>(input.size());
             for (T entity : input) {
-                data.add(entityMapper.toDb(requireEntity(entity)));
+                requireEntity(entity);
+                data.add(withRelationships ? entityMapper.toDb(entity)
+                        : ToDbCycleGuard.propertiesOnly(() -> entityMapper.toDb(entity)));
             }
             GraphWritePlan plan = GraphWritePlan.of(mode, withRelationships, label, idProperty(), data,
                     reactiveRegistry.mappers());
@@ -561,32 +564,33 @@ public abstract class ReactiveRepository<T> {
     }
 
     private Uni<Void> execute(ReactiveQueryRunner tx, GraphWritePlan plan) {
-        Set<String> existing = new HashSet<>();
-        Uni<Void> chain = Uni.createFrom().voidItem();
-        for (GraphWritePlan.Statement query : plan.existenceQueries()) {
-            chain = chain.chain(() -> records(tx, query.cypher(), query.parameters())
-                    .invoke(rows -> rows.forEach(rec -> existing
-                            .add(GraphWritePlan.existingKey(rec.get("label").asString(), rec.get("id").asObject()))))
-                    .replaceWithVoid());
+        GraphWritePlan.Statement query = plan.existenceQuery();
+        if (query != null) {
+            // one level of new related nodes at a time: the next level depends on this one
+            return records(tx, query.cypher(), query.parameters())
+                    .invoke(rows -> {
+                        Set<String> existing = new HashSet<>();
+                        rows.forEach(rec -> existing
+                                .add(GraphWritePlan.existingKey(rec.get("label").asString(), rec.get("id").asObject())));
+                        plan.markExisting(existing);
+                    })
+                    .chain(() -> execute(tx, plan));
         }
-        // the writes depend on the result of the existence queries
-        return chain.chain(() -> {
-            Uni<Void> writes = Uni.createFrom().voidItem();
-            for (GraphWritePlan.Statement statement : plan.writes(existing)) {
-                if (statement.expectedCount() >= 0) {
-                    writes = writes.chain(() -> records(tx, statement.cypher(), statement.parameters())
-                            .invoke(rows -> {
-                                if (rows.getFirst().get("count").asLong() < statement.expectedCount()) {
-                                    throw new NotFoundRepositoryException(getEntityType().getSimpleName() + " not found");
-                                }
-                            })
-                            .replaceWithVoid());
-                } else {
-                    writes = writes.chain(() -> consume(tx, statement.cypher(), statement.parameters()));
-                }
+        Uni<Void> writes = Uni.createFrom().voidItem();
+        for (GraphWritePlan.Statement statement : plan.writes()) {
+            if (statement.expectedCount() >= 0) {
+                writes = writes.chain(() -> records(tx, statement.cypher(), statement.parameters())
+                        .invoke(rows -> {
+                            if (rows.getFirst().get("count").asLong() < statement.expectedCount()) {
+                                throw new NotFoundRepositoryException(getEntityType().getSimpleName() + " not found");
+                            }
+                        })
+                        .replaceWithVoid());
+            } else {
+                writes = writes.chain(() -> consume(tx, statement.cypher(), statement.parameters()));
             }
-            return writes;
-        });
+        }
+        return writes;
     }
 
     // ----------------------------------------------------------
@@ -601,15 +605,14 @@ public abstract class ReactiveRepository<T> {
         if (entities.isEmpty()) {
             return Uni.createFrom().item(entities);
         }
-        Uni<List<T>> loaded;
         if (relationLoader != null && relationVisitor != null) {
             ReactiveRelationVisitor.VisitorContext context = relationVisitor.newContext();
             context.runner = tx;
-            loaded = relationLoader.loadRelations(entities, 0, context);
-        } else {
-            loaded = Uni.createFrom().item(entities);
+            // post-load converters included
+            return RelationBatch.loadBreadthFirst(this, entities, context).replaceWith(entities);
         }
-        return loaded.invoke(list -> list.forEach(entityMapper::applyPostLoadConverters)).replaceWith(entities);
+        entities.forEach(entityMapper::applyPostLoadConverters);
+        return Uni.createFrom().item(entities);
     }
 
     /**
@@ -636,6 +639,33 @@ public abstract class ReactiveRepository<T> {
             return inRead(null, tx -> queryRelatedIn(tx, cypher, sourceIds));
         }
         return queryRelatedIn(runner, cypher, sourceIds);
+    }
+
+    /**
+     * Runs the relationship queries of several fields of this entity type as one query for a batch of
+     * source ids. Used by the generated relation loaders.
+     *
+     * @return per field index, the mapped targets per source id key (see {@link RelationBatch#key(Object)})
+     */
+    public Uni<Map<Integer, Map<Object, List<Object>>>> queryRelated(List<RelationBatch.Query> queries,
+            List<Object> sourceIds, ReactiveRelationVisitor.VisitorContext context) {
+        ReactiveQueryRunner runner = context != null ? context.runner : null;
+        if (runner == null) {
+            return inRead(null, tx -> queryRelatedIn(tx, queries, sourceIds));
+        }
+        return queryRelatedIn(runner, queries, sourceIds);
+    }
+
+    private Uni<Map<Integer, Map<Object, List<Object>>>> queryRelatedIn(ReactiveQueryRunner tx,
+            List<RelationBatch.Query> queries, List<Object> sourceIds) {
+        String cypher = RelationBatch.union(queries);
+        Map<Integer, RelationBatch.Query> byField = RelationBatch.byField(queries);
+        Map<Integer, Map<Object, List<Object>>> results = new HashMap<>();
+        return Multi.createFrom().iterable(RelationBatch.chunks(sourceIds))
+                .onItem().transformToUniAndConcatenate(chunk -> records(tx, cypher, Map.of("ids", chunk)))
+                .invoke(rows -> rows.forEach(rec -> RelationBatch.collect(rec, byField, results)))
+                .collect().last()
+                .replaceWith(results);
     }
 
     private Uni<Map<Object, List<T>>> queryRelatedIn(ReactiveQueryRunner tx, String cypher, List<Object> sourceIds) {

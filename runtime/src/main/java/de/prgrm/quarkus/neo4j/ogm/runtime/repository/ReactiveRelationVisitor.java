@@ -206,6 +206,8 @@ public class ReactiveRelationVisitor {
         int maxDepth;
         /** The transaction the relationships are loaded in, or {@code null} for a transaction per query. */
         org.neo4j.driver.reactive.ReactiveQueryRunner runner;
+        /** Entities waiting for the next traversal level of a breadth-first load, or {@code null}. */
+        volatile java.util.Deque<RelationBatch.Pending> pending;
 
         public VisitorContext(int maxDepth) {
             this.maxDepth = maxDepth;

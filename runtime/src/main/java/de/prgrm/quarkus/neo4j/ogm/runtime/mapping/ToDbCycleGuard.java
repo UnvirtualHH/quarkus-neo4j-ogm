@@ -20,6 +20,9 @@ public final class ToDbCycleGuard {
 
     private static final ThreadLocal<Map<Object, Boolean>> IN_PROGRESS = new ThreadLocal<>();
 
+    /** Set while converting the properties only: every entity then counts as already in progress. */
+    private static final ThreadLocal<Boolean> PROPERTIES_ONLY = new ThreadLocal<>();
+
     private ToDbCycleGuard() {
     }
 
@@ -31,6 +34,9 @@ public final class ToDbCycleGuard {
      *         {@code false} if the entity is already being converted further up the stack (cycle)
      */
     public static boolean enter(Object entity) {
+        if (PROPERTIES_ONLY.get() != null) {
+            return false;
+        }
         Map<Object, Boolean> inProgress = IN_PROGRESS.get();
         if (inProgress == null) {
             inProgress = new IdentityHashMap<>();
@@ -51,6 +57,22 @@ public final class ToDbCycleGuard {
         inProgress.remove(entity);
         if (inProgress.isEmpty()) {
             IN_PROGRESS.remove();
+        }
+    }
+
+    /**
+     * Runs a conversion that skips the relationships of every entity: the mappers return the properties only,
+     * without converting related entities.
+     */
+    public static <R> R propertiesOnly(java.util.function.Supplier<R> conversion) {
+        if (PROPERTIES_ONLY.get() != null) {
+            return conversion.get();
+        }
+        PROPERTIES_ONLY.set(Boolean.TRUE);
+        try {
+            return conversion.get();
+        } finally {
+            PROPERTIES_ONLY.remove();
         }
     }
 }

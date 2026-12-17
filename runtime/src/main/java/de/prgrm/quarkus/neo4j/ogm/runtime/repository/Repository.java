@@ -10,6 +10,7 @@ import org.neo4j.driver.Record;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.EntityMapper;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.EntityWithRelations;
 import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.RelationLoader;
+import de.prgrm.quarkus.neo4j.ogm.runtime.mapping.ToDbCycleGuard;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.errors.Neo4jExceptionTranslator;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.errors.NotFoundRepositoryException;
 import de.prgrm.quarkus.neo4j.ogm.runtime.repository.util.CypherIdentifier;
@@ -413,7 +414,9 @@ public abstract class Repository<T> {
         try {
             List<EntityWithRelations> data = new ArrayList<>(entities.size());
             for (T entity : entities) {
-                data.add(entityMapper.toDb(requireEntity(entity)));
+                requireEntity(entity);
+                data.add(withRelationships ? entityMapper.toDb(entity)
+                        : ToDbCycleGuard.propertiesOnly(() -> entityMapper.toDb(entity)));
             }
             GraphWritePlan plan = GraphWritePlan.of(mode, withRelationships, label, idProperty(), data,
                     registry.mappers());
@@ -425,12 +428,13 @@ public abstract class Repository<T> {
     }
 
     private void execute(SimpleQueryRunner tx, GraphWritePlan plan) {
-        Set<String> existing = new HashSet<>();
-        for (GraphWritePlan.Statement query : plan.existenceQueries()) {
+        for (GraphWritePlan.Statement query = plan.existenceQuery(); query != null; query = plan.existenceQuery()) {
+            Set<String> existing = new HashSet<>();
             tx.run(query.cypher(), query.parameters()).forEachRemaining(rec -> existing
                     .add(GraphWritePlan.existingKey(rec.get("label").asString(), rec.get("id").asObject())));
+            plan.markExisting(existing);
         }
-        for (GraphWritePlan.Statement statement : plan.writes(existing)) {
+        for (GraphWritePlan.Statement statement : plan.writes()) {
             var result = tx.run(statement.cypher(), statement.parameters());
             if (statement.expectedCount() >= 0) {
                 if (result.single().get("count").asLong() < statement.expectedCount()) {
@@ -683,7 +687,8 @@ public abstract class Repository<T> {
             return;
         }
         if (relationLoader != null && relationVisitor != null) {
-            relationLoader.loadRelations(entities, 0, runner);
+            RelationBatch.loadBreadthFirst(this, entities, runner);
+            return; // post-load converters included
         }
         for (T entity : entities) {
             entityMapper.applyPostLoadConverters(entity);
@@ -707,6 +712,24 @@ public abstract class Repository<T> {
                     .add(entityMapper.map(rec, "node")));
         }
         return related;
+    }
+
+    /**
+     * Runs the relationship queries of several fields of this entity type as one query for a batch of
+     * source ids. Used by the generated relation loaders.
+     *
+     * @return per field index, the mapped targets per source id key (see {@link RelationBatch#key(Object)})
+     */
+    public Map<Integer, Map<Object, List<Object>>> queryRelated(SimpleQueryRunner runner,
+            List<RelationBatch.Query> queries, List<Object> sourceIds) {
+        String cypher = RelationBatch.union(queries);
+        Map<Integer, RelationBatch.Query> byField = RelationBatch.byField(queries);
+        Map<Integer, Map<Object, List<Object>>> results = new HashMap<>();
+        for (List<Object> chunk : RelationBatch.chunks(sourceIds)) {
+            runner.run(cypher, Values.parameters("ids", chunk))
+                    .forEachRemaining(rec -> RelationBatch.collect(rec, byField, results));
+        }
+        return results;
     }
 
     protected void resetVisitor() {
