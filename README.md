@@ -768,6 +768,29 @@ mvn clean install -Dnative -Dquarkus.native.container-build
 
 The project is compiled for Java 21 (the Quarkus 4 baseline) and builds on any newer JDK.
 
+### Test Suites of the Integration Tests
+
+- **Graph of the Gods** (`it.gods`): traversals, cycles, every relationship direction, updates, unlinks and
+  deletes on a fixed graph; every write is checked against a snapshot of the whole graph.
+- **Model-based tests** (`it.modelbased`): random sequences of saves, updates, deletes, queries and
+  transactions (generated with [jqwik](https://jqwik.net)) run against the OGM and an in-memory reference
+  model; after every step the database must equal the model. A failure is shrunk to a minimal sequence and
+  reported with the seed to replay it. The seed is random on every run:
+
+  ```bash
+  # more and longer sequences
+  mvn verify -pl integration-tests -Dtest=ModelBasedPeerTest -Dmbt.tries=300 -Dmbt.steps=40
+  # replay a reported failure
+  mvn verify -pl integration-tests -Dtest=ModelBasedPeerTest -Dmbt.seed=<seed> -Dmbt.tries=1
+  ```
+
+- **Benchmark** (`it.bench`, off by default): the OGM against hand-written driver code with the same result;
+  writes the table to `integration-tests/target/benchmark-results.md`:
+
+  ```bash
+  mvn verify -pl integration-tests -Dtest=OgmVsDriverBenchmarkTest -Dogm.benchmark=true
+  ```
+
 ### Releasing
 
 Releases are published to Maven Central from the root directory with the `release` profile, which signs the
