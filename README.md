@@ -18,7 +18,11 @@ loaders are generated at compile time by an annotation processor; the extension 
   same semantics.
 - **Safe graph writes**: saving an entity links related entities that already exist instead of overwriting
   them; all statements of a save run in one transaction, batched with `UNWIND`.
-- **Batched relationship loading** with depth limits and cycle detection.
+- **Fast relationship loading**: where the model allows it, entities load with all their relationships in one
+  query, otherwise batched level by level; with depth limits and cycle detection. Reads take at most about 15% longer
+  than hand-written driver code (see [Performance](#performance)).
+- **Serializable concurrent writes**: concurrent saves and deletes behave as if they ran one after another,
+  although Neo4j isolates only "read committed" (see [Concurrency](#concurrency)).
 - **Context-aware converters** that can read the owning entity (including its loaded relationships).
 
 ## Features
@@ -26,8 +30,11 @@ loaders are generated at compile time by an annotation processor; the extension 
 - Node entities with `@NodeEntity`, ids with `@NodeId` (optionally generated UUIDs), custom property names,
   enums (by name or ordinal), `@Transient` fields and custom attribute converters. Fields inherited from
   superclasses (also generic ones) are mapped.
-- Property types: `String`, all primitives and their wrappers, `UUID`, enums, `LocalDate`, `LocalDateTime`,
-  `LocalTime`, `OffsetDateTime`, `ZonedDateTime`, and `List`/`Set`/`Collection` of these. Unsupported types are a compile-time warning (or an error when explicitly mapped).
+- Property types: `String`, all primitives and their wrappers (`char`/`Character` as a one-character string),
+  `byte[]`, `UUID`, enums, `Instant`, `LocalDate`, `LocalDateTime`, `LocalTime`, `OffsetDateTime`,
+  `ZonedDateTime`, spatial points (`org.neo4j.driver.types.Point` or the extension's `GeoPoint`), and
+  `List`/`Set`/`Collection` of these. Unsupported types are a compile-time warning (or an error when explicitly
+  mapped).
 - Entities are validated at compile time: a missing or duplicate `@NodeId`, a missing no-args constructor or
   accessor, invalid identifiers, ambiguous relationship mappings and similar mistakes are compile errors on
   the offending element.
@@ -38,6 +45,7 @@ loaders are generated at compile time by an annotation processor; the extension 
 - Transactions: `@Transactional` for the blocking API, `ReactiveTransactionManager#inTransaction` for the
   reactive API; everything else runs in managed transactions with automatic retries.
 - Optional unique constraints on entity ids, created at startup (enabled by default).
+- Neo4j 4.4, 5.x, 2025.x and 2026.x, also with Cypher 25 as the default language; tested against each in CI.
 
 ## Getting Started
 
@@ -690,6 +698,8 @@ out. That is Neo4j's isolation level, also inside an explicit transaction.
 | `querySingle(cypher[, params])` | `T` or `null` | `Uni<T>` (`null` item) |
 | `querySingleOptional(cypher[, params])` | `Optional<T>` | `Uni<Optional<T>>` |
 | `queryWithoutRelations(cypher, params)` | `List<T>` | `Multi<T>` |
+| `loadRelationsLevelByLevel(List<T>)` | `List<T>` (for comparisons, diagnostics) | – |
+| `loadsRelationshipsInOneQuery()` | `boolean` | `boolean` |
 | `queryScalar(cypher[, params], mapper)` | `R` | `Uni<R>` |
 | `queryScalarList(cypher, params, mapper)` | `List<R>` | `Uni<List<R>>` |
 | `execute(cypher, params)` | `void` | `Uni<Void>` |
@@ -796,6 +806,13 @@ class PersonRepositoryTest {
 - **`BOTH`/`UNDIRECTED` relationships load each target once** (previously twice when edges existed in both
   directions).
 - **Unknown stored enum values** fail with an `IllegalStateException` naming entity, field and value.
+- **Concurrent writes are serializable**: saves lock what they link, and a save that conflicts with a concurrent
+  transaction (deadlock, a related node deleted meanwhile) is retried, outside an explicit transaction. Inside
+  `@Transactional` or `inTransaction` it fails with `TransientRepositoryException` and has no effect: retry the
+  transaction (see [Concurrency](#concurrency)).
+- **Relationships load in one query** with their entities where the model allows it (types without cycles);
+  the result is the same as before. `quarkus.neo4j-ogm.load-relationships-in-one-query=false` loads level by
+  level as before.
 - **`@Query`**: `BOOLEAN`/`LONG` queries return `false`/`0` when there is no row or the value is `null`;
   scalar queries that write run in a write transaction; Cypher parameters named like Java keywords get a
   trailing underscore as method parameter (`$class` → `class_`).
@@ -911,6 +928,28 @@ quarkus-neo4j-ogm-processor (annotation processor, compile time)
    are followed further.
 3. **Write**: batched `UNWIND` parts write the roots, create missing related entities and reconcile edges,
    packed into as few statements as possible (up to 5,000 rows each), all in one transaction.
+
+## Performance
+
+The benchmark in the integration tests (`it.bench`, see [Test Suites](#test-suites-of-the-integration-tests))
+runs every operation with the OGM and with hand-written driver code that produces the same result (the same
+graph changes, the same objects loaded), against the same database. Medians of 15 runs, Neo4j 5.26:
+
+| Scenario | OGM / driver |
+|---|---:|
+| Insert 10,000 nodes (`createAllBatch`) | 0.86 |
+| Insert 1,000 orders, each linked to 1 customer and 5 products (`createAll`) | 1.83 |
+| 200x `findById` (order with customer, 5 products and their categories) | 1.06 |
+| `findAll`, 1,000 orders with relationships (12,000 objects) | 1.13 |
+| Page of 50, sorted, with total count (`findAllPaged`) | 1.06 |
+| 200x reactive `findById`, 16 at a time (driver: async API) | 1.16 |
+| 200x `update` (properties and one of 5 products swapped), one transaction each | 1.34 |
+| `mergeAllBatch`, 1,000 orders (properties only) | 1.30 |
+| `deleteAllByIds`, 1,000 orders with 6,000 edges | 1.01 |
+
+Writes with relationships take more statements than the driver code: the OGM first finds out which related
+entities exist (creating or locking them, so that concurrent saves stay serializable, see
+[Concurrency](#concurrency)) and then links them.
 
 ## Performance Tips
 
